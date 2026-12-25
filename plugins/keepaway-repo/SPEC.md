@@ -380,7 +380,8 @@ Run from the mod folder:
    GitHub call). The register tests stub `$` in memory: gh and git never run.
 3. `scripts/keepaway-look-check.sh`: exit 0 means no hex colour, colour function or emoji in `hooks/*.ts(x)` except `logo.ts` and
    `keepglide.ts`, the two marks (the KeepAway Repo product mark and the KeepGlide mark), and `action-icons.ts`, which is exempt from the emoji scan only (it holds every emoji of KeepAway Repo). `scripts/keepaway-look-selftest.sh` runs the gate on a copy and checks those cases.
-4. `agentic-mod-release-tool.sh keepaway-repo --check` must pass before the mod is installed (CLAUDE.md rule 6a).
+4. `scripts/keepaway-docs-check.sh` and `scripts/keepaway-version-check.sh` exit 0; `scripts/keepaway-docs-selftest.sh` and
+   `scripts/keepaway-version-selftest.sh` run them on a copy. The scripts need bash 4, GNU sed and GNU grep.
    The mod is installed from this repository's marketplace (README, Installation).
 
 Limits of the tests: the pane draws with the real clock, so age texts are checked by pattern; no test calls the real GitHub

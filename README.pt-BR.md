@@ -101,7 +101,7 @@ flowchart LR
     GH[GitHub via gh: marcos, issues, PRs] --> POLL
     GIT[Git local: remote, branch, log] --> POLL
     REC[Registros de sessão do Desktop] --> POLL
-    POLL[Consulta a cada 60 s aberto, 5 min fechado, prazo de 30 s] --> SNAP[Snapshot em um único átomo]
+    POLL[Consulta no uso, no máximo uma a cada 60 s, prazo de 30 s] --> SNAP[Snapshot em um único átomo]
     SNAP --> PANE[Painel: /keepaway]
     SNAP --> BAND[Faixa acima do prompt]
 ```
@@ -110,11 +110,11 @@ A volta principal de uma consulta:
 
 ```mermaid
 sequenceDiagram
-    participant T as Temporizador
+    participant T as Uso da sessão
     participant K as KeepAway Repo
     participant G as gh e git
     participant D as Registros do Desktop
-    T->>K: tique na cadência do sinal de aberto
+    T->>K: conexão, abertura do painel ou início de sessão
     K->>G: marcos, issues abertas, PRs abertos e totais dos marcos (4 chamadas gh, em paralelo)
     G-->>K: JSON do GitHub
     K->>D: lista os registros, lê os alterados
@@ -124,7 +124,7 @@ sequenceDiagram
     K-->>T: um snapshot gravado no átomo, depois um redesenho
 ```
 
-O temporizador consulta a cada 60 segundos enquanto o painel está aberto, e a cada 5 minutos enquanto ele está fechado, para a faixa continuar atualizada. Uma consulta que não termina em 30 segundos é abandonada, e uma nova consulta pode começar. O painel e a faixa só leem o snapshot; não chamam processo nem arquivo. Depois do limite do GitHub, o mod espera 2 minutos antes de ler o GitHub de novo; cada consulta limitada dobra a espera, até 15 minutos, e uma consulta em que todas as leituras respondem zera a espera.
+Não há consulta periódica. O mod lê o repositório quando a sessão é usada. Consulta na hora quando uma sessão começa com uma superfície conectada. Também consulta quando um cliente se conecta e quando o painel abre (uma vez por abertura), no máximo uma vez a cada 60 segundos; uma abertura passa esse limite quando a última consulta deixou de pedir uma linha de resumo ou uma explicação de passo só porque o painel estava fechado, para que ela possa ser pedida. Digitar e rodar turnos não consultam nada. Definir ou limpar a issue da janela também consulta uma vez, e o mesmo vale, com o painel aberto, para ligar ou desligar os resumos e para uma linha de resumo recém-escrita. Uma explicação de passo pedida pela janela aparece no painel aberto dela assim que é escrita, sem consulta. Abrir o painel conta como uso, haja ou não uma superfície listada como conectada; sem nenhuma listada, nada mais inicia uma consulta nova (uma que já esteja na fila ainda roda). Uma consulta que não termina em 30 segundos é abandonada, e uma nova consulta pode começar. O painel e a faixa só leem o snapshot; não chamam processo nem arquivo. Quando os dados têm mais de 2 minutos, a faixa diz há quanto tempo foram lidos, menos na linha ociosa depois de um turno, que nunca mostra a idade dos dados. Depois do limite do GitHub, o mod espera 2 minutos antes de ler o GitHub de novo; cada consulta limitada dobra a espera, até 15 minutos, e uma consulta em que todas as leituras respondem zera a espera.
 
 O mapeamento de sessão para issue usa a primeira correspondência e nunca junta duas sessões. As regras completas estão na [especificação](plugins/keepaway-repo/SPEC.md), em inglês.
 
@@ -137,25 +137,25 @@ O mapeamento de sessão para issue usa a primeira correspondência e nunca junta
 | Plataforma | Status | Observações |
 |---|---|---|
 | Claude Code Desktop no Linux | ✅ | |
-| Claude Code Desktop no macOS | ⚠️ | Não testado. O caminho padrão dos registros é o mesmo `~/.config/Claude/claude-code-sessions`; o código não o verifica no macOS. |
+| Claude Code Desktop no macOS | ⚠️ | Coberto pelos testes, não executado de ponta a ponta a partir deste repositório. Os registros são lidos de `~/Library/Application Support/Claude`, e o `gh` também é procurado em `~/.local/bin`, `/opt/homebrew/bin` e `/usr/local/bin`. |
 | Claude Code Desktop no Windows | ⚠️ | Não testado. As duas pastas padrão são montadas a partir de `HOME`; sem `HOME`, o código não encontra nenhuma pasta. |
 
 ## 🚀 Instalação
 
-O KeepAway Repo é instalado pelo `sophia-mods`, o marketplace local dos mods do Claude Code da Sophia: a pasta `~/.claude/mods`, cujo `.claude-plugin/marketplace.json` lista o `keepaway-repo`.
+O KeepAway Repo é instalado a partir deste repositório, que é o seu próprio marketplace: o `.claude-plugin/marketplace.json`, chamado `keepglide-local`, lista o `keepaway-repo`. Esses comandos ainda não foram executados para este plugin.
 
 ### 1️⃣ Adicione o marketplace (uma vez por máquina)
 
-Pule este passo quando `claude plugin marketplace list` já mostrar `sophia-mods`.
+Pule este passo quando `claude plugin marketplace list` já mostrar `keepglide-local`.
 
 ```bash
-claude plugin marketplace add ~/.claude/mods
+claude plugin marketplace add KeepGlide/keepaway-repo
 ```
 
 ### 2️⃣ Instale o plugin
 
 ```bash
-claude plugin install keepaway-repo@sophia-mods
+claude plugin install keepaway-repo@keepglide-local
 ```
 
 ### 3️⃣ Carregue o plugin
@@ -178,7 +178,7 @@ claude --plugin-dir keepaway-repo/plugins/keepaway-repo
 </details>
 
 > [!NOTE]
-> **Catálogo KeepGlide: pendente.** O catálogo KeepGlide ([KeepGlide/claude-plugins](https://github.com/KeepGlide/claude-plugins)) ainda não tem uma entrada `keepaway`. Quando a entrada for publicada, a instalação por ele será `claude plugin marketplace add KeepGlide/claude-plugins` e depois `claude plugin install keepaway-repo@keepglide`, e os comandos de atualização e desinstalação abaixo levam `@keepglide` no lugar de `@sophia-mods`. Esses comandos ainda não foram executados para este plugin.
+> **Catálogo KeepGlide: pendente.** O catálogo KeepGlide ([KeepGlide/claude-plugins](https://github.com/KeepGlide/claude-plugins)) ainda não tem uma entrada `keepaway`. Quando a entrada for publicada, a instalação por ele será `claude plugin marketplace add KeepGlide/claude-plugins` e depois `claude plugin install keepaway-repo@keepglide`, e os comandos de atualização e desinstalação abaixo levam `@keepglide` no lugar de `@keepglide-local`. Esses comandos ainda não foram executados para este plugin.
 
 ### Instale a partir de um zip baixado
 
@@ -190,7 +190,7 @@ Use este caminho quando você tiver o `.zip` deste repositório, sem acesso ao m
 
 ## 🤖 Instalação por um agente de IA (spec)
 
-> **Para o agente:** siga esta spec passo a passo e compare cada resultado com **Expect**. Pare e relate à pessoa a qualquer divergência. As instruções da sua usuária vêm primeiro. A spec instala pelo marketplace `sophia-mods`, como faz a [Instalação](#-instalação).
+> **Para o agente:** siga esta spec passo a passo e compare cada resultado com **Expect**. Pare e relate à pessoa a qualquer divergência. As instruções da sua usuária vêm primeiro. A spec instala pelo marketplace `keepglide-local`, como faz a [Instalação](#-instalação).
 
 Regras de base:
 
@@ -203,8 +203,8 @@ Regras de base:
 |---|---|---|---|
 | 1 | Conferir se o gh está logado | `gh auth status` | Saída 0 e uma linha `Logged in to github.com`. Se não, a pessoa roda `gh auth login`. |
 | 2 | Conferir se o repositório tem um remote no GitHub | `git remote get-url origin` | Saída 0 e uma URL cujo host é `github.com`, ou um alias SSH com `github` no nome (por exemplo `git@github-<label>:<owner>/<repo>.git`). Se não, o painel mostra `sem remote no GitHub para este repo`. |
-| 3 🧑 | Adicionar o marketplace, a menos que `claude plugin marketplace list` já mostre `sophia-mods` | `claude plugin marketplace add ~/.claude/mods` | Saída 0, e `claude plugin marketplace list` mostra `sophia-mods` com `Source: Folder (<path>)`. |
-| 4 🧑 | Instalar o plugin | `claude plugin install keepaway-repo@sophia-mods` | Saída 0, e `claude plugin list` mostra `keepaway-repo@sophia-mods` com `Version: 0.2.0-beta.26` e `Status: ✔ enabled`. |
+| 3 🧑 | Adicionar o marketplace, a menos que `claude plugin marketplace list` já mostre `keepglide-local` | `claude plugin marketplace add KeepGlide/keepaway-repo` | Saída 0, e `claude plugin marketplace list` mostra `keepglide-local` com `Source: GitHub (KeepGlide/keepaway-repo)`. |
+| 4 🧑 | Instalar o plugin | `claude plugin install keepaway-repo@keepglide-local` | Saída 0, e `claude plugin list` mostra `keepaway-repo@keepglide-local` com `Version: 0.2.0-beta.26` e `Status: ✔ enabled`. |
 | 5 | Conferir se o comando está registrado | Em uma sessão do Desktop, `/keepaway bogus` | Um toast com a linha de uso `Usage: /keepaway open \| issue <n> \| issue none \| lang en\|pt-BR\|auto \| summary on\|off` em inglês, ou `Uso: /keepaway open \| issue <n> \| issue none \| lang en\|pt-BR\|auto \| summary on\|off` em português. Nada muda. |
 | 6 | Abrir o painel | `/keepaway` | Abre um painel com o título `KeepAway Repo`. Mostra `Carregando o repo...`, depois as issues abertas por milestone, ou uma linha de erro de [Solução de problemas](#-solução-de-problemas). |
 | 7 | Trocar o idioma para português | `/keepaway lang pt-BR` | O painel e a faixa mudam para português. Durante o carregamento, o painel mostra `Carregando o repo...`. |
@@ -219,19 +219,19 @@ Regras de base:
 **Desfazer** (🧑 a pessoa decide):
 
 1. Rode `/keepaway lang auto` e `/keepaway issue none` em cada janela onde foram usados.
-2. Rode `claude plugin uninstall keepaway-repo@sophia-mods`.
-3. Rode `claude plugin marketplace remove sophia-mods` só se o passo 3 o adicionou e nenhum outro plugin usar esse marketplace.
+2. Rode `claude plugin uninstall keepaway-repo@keepglide-local`.
+3. Rode `claude plugin marketplace remove keepglide-local` só se o passo 3 o adicionou e nenhum outro plugin usar esse marketplace.
 
 ## 🔄 Atualização
 
 Atualize o marketplace e depois o plugin. A atualização imprime `updated from <old> to <new>` e `Restart to apply changes`.
 
 ```bash
-claude plugin marketplace update sophia-mods
+claude plugin marketplace update keepglide-local
 ```
 
 ```bash
-claude plugin update keepaway-repo@sophia-mods
+claude plugin update keepaway-repo@keepglide-local
 ```
 
 Reinicie o Claude Code, ou rode `/reload-plugins`, depois de uma atualização, como depois de uma instalação.
@@ -239,7 +239,7 @@ Reinicie o Claude Code, ou rode `/reload-plugins`, depois de uma atualização, 
 ## 🧹 Desinstalação
 
 ```bash
-claude plugin uninstall keepaway-repo@sophia-mods
+claude plugin uninstall keepaway-repo@keepglide-local
 ```
 
 Reinicie o Claude Code, ou rode `/reload-plugins`, depois. O que o mod deixa para trás:
@@ -248,14 +248,14 @@ Reinicie o Claude Code, ou rode `/reload-plugins`, depois. O que o mod deixa par
 |---|---|---|
 | Código e hooks do plugin | Instalação de plugins do Claude Code | Removidos por `claude plugin uninstall`. |
 | Idioma guardado (`lang`) e issues de janela (`override:<id da sessão>`) | Armazenamento do mod no Claude Code | Ficam. O mod não tem nenhum passo que os apague. As substituições expiram em 30 dias, ou antes, quando nenhum registro de sessão lista a sessão. Para limpar o idioma antes, rode `/keepaway lang auto`. |
-| Registros de sessão e config do Desktop | `~/.config/Claude/claude-code-sessions`, `~/.config/Claude/claude_desktop_config.json` (só os Grupos da barra lateral e as sessões de cada um são lidos) | Não são tocados. O mod só os lê. |
+| Registros de sessão e config do Desktop | `claude-code-sessions` e `claude_desktop_config.json` na pasta do Desktop (só os Grupos da barra lateral e as sessões de cada um são lidos) | Não são tocados. O mod só os lê. |
 | GitHub e o repositório | GitHub e a sua árvore de trabalho | Não são tocados. O mod não grava nada lá. |
 
 ## 🧭 Uso
 
 | Comando | O que faz |
 |---|---|
-| `/keepaway` ou `/keepaway open` | Abre o painel. Consulta na hora quando o snapshot é mais antigo que um intervalo. O botão Open da faixa faz o mesmo. |
+| `/keepaway` ou `/keepaway open` | Abre o painel. Cada abertura consulta uma vez, a menos que uma consulta tenha rodado nos últimos 60 segundos; esse limite não vale depois de uma consulta com o painel fechado que encontrou primeiros prompts longos ou passos de plano. O botão Abrir da faixa faz o mesmo. |
 | `/keepaway issue <n>` | Define a issue desta janela, de 1 a 999999. Guardada por sessão como `override:<id da sessão>` por 30 dias. Só uma sessão do Desktop pode defini-la; qualquer outra janela recebe um toast. Um toast nomeia a issue (`Issue definida como #<n>`), e a faixa é atualizada na hora, mesmo com o painel fechado. |
 | `/keepaway issue none` | Limpa a issue desta janela. Um toast diz `Issue limpa`. |
 | `/keepaway lang en\|pt-BR\|auto` | Guarda o idioma (não importa maiúsculas) e troca na hora. `auto` remove a escolha guardada e segue o ambiente. Palavras a mais depois da escolha (por exemplo `/keepaway lang pt-BR agora`) mostram o toast de uso e não mudam nada. |
@@ -266,12 +266,10 @@ Reinicie o Claude Code, ou rode `/reload-plugins`, depois. O que o mod deixa par
 
 | Nome | Padrão | Efeito |
 |---|---|---|
-| `KEEPAWAY_POLL_MS` | `60000` | Intervalo de consulta com o painel aberto. Um valor abaixo de 1000, ou que não seja número inteiro, é ignorado e vale o padrão. |
-| `KEEPAWAY_BAND_POLL_MS` | `300000` | Intervalo de consulta com o painel fechado. Mesma regra de `KEEPAWAY_POLL_MS`. |
-| `KEEPAWAY_DESKTOP_SESSIONS` | `$HOME/.config/Claude/claude-code-sessions` | Pasta de registros de sessão que é lida (somente leitura). Definida para os testes. |
+| `KEEPAWAY_DESKTOP_SESSIONS` | `claude-code-sessions` na pasta do Desktop | Pasta de registros de sessão que é lida (somente leitura). Definida para os testes. |
 | `LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE` | sem valor | Idioma quando nenhuma escolha está guardada: decide a primeira variável definida. `pt*` dá português; qualquer outra coisa dá inglês. Uma escolha guardada com `/keepaway lang` sempre vence. |
 
-A pasta padrão é montada a partir de `HOME`. Sem `HOME`, o mod não encontra a pasta de registros.
+A pasta do Desktop é `$HOME/Library/Application Support/Claude` quando ela existe (macOS), senão `$HOME/.config/Claude`. Sem `HOME`, o mod não encontra a pasta de registros.
 
 Fixo no código, não configurável:
 
@@ -313,13 +311,13 @@ Fixo no código, não configurável:
 
 | Sintoma | Causa | Solução |
 |---|---|---|
-| `claude plugin install keepaway-repo@keepglide` não encontra o plugin | A entrada do catálogo ainda não foi publicada (veja [Instalação](#-instalação)). | Instale pelo `sophia-mods`, ou aguarde a entrada. |
+| `claude plugin install keepaway-repo@keepglide` não encontra o plugin | A entrada do catálogo ainda não foi publicada (veja [Instalação](#-instalação)). | Instale pelo `keepglide-local`, ou aguarde a entrada. |
 | `gh not found: showing sessions only` (`gh não encontrado: mostrando só as sessões`) | O `gh` não inicia (não instalado, ou fora do caminho que o Claude Code enxerga). | Instale o [`gh`](https://cli.github.com/) e confira com `gh --version`. |
-| `gh is not signed in` (`gh sem login`) | O `gh` sai com uma mensagem de login. | Rode `gh auth login`. A próxima consulta já usa o login (60 s com o painel aberto, 5 min fechado). |
-| `GitHub rate limit: showing the last data` (`limite do GitHub: mostrando o último dado`) | Foi atingido o limite de requisições da API do GitHub. Sem leitura boa ainda, a linha não tem idade. | Aguarde. O último dado fica na tela até uma consulta dar certo. |
+| `gh is not signed in` (`gh sem login`) | O `gh` sai com uma mensagem de login. | Rode `gh auth login`, depois feche o painel e abra de novo após 60 segundos (conectar-se de novo à sessão também consulta). |
+| `GitHub rate limit: showing the last data` (`limite do GitHub: mostrando o último dado`) | Foi atingido o limite de requisições da API do GitHub. Sem leitura boa ainda, a linha não tem idade. | Aguarde, depois feche o painel e abra de novo (conectar-se de novo à sessão também consulta). Só esperar não consulta nada. O último dado fica na tela até uma consulta dar certo. |
 | `GitHub rate limit: showing data last read 12 min ago` (`limite do GitHub: mostrando dados lidos há 12 min`) (exemplo) | O mesmo limite, com uma leitura boa por trás dos dados na tela. A idade é o tempo desde essa leitura. | Aguarde, como acima. A espera dobra a cada consulta limitada, até 15 minutos (veja o parágrafo de consultas). |
-| `GitHub did not answer in time` (`o GitHub não respondeu a tempo`) | Uma chamada do `gh` passou de 15 s. Sem leitura boa ainda, a linha não tem idade. | Confira a rede e rode a chamada que falhou à mão. A próxima consulta tenta de novo. |
-| `GitHub did not answer in time: showing data last read 12 min ago` (`o GitHub não respondeu a tempo: mostrando dados lidos há 12 min`) (exemplo) | A mesma demora, com uma leitura boa por trás dos dados na tela. | Confira a rede. A próxima consulta tenta de novo. |
+| `GitHub did not answer in time` (`o GitHub não respondeu a tempo`) | Uma chamada do `gh` passou de 15 s. Sem leitura boa ainda, a linha não tem idade. | Confira a rede e rode a chamada que falhou à mão. Para consultar de novo, feche o painel e abra após 60 segundos, ou conecte-se de novo à sessão. |
+| `GitHub did not answer in time: showing data last read 12 min ago` (`o GitHub não respondeu a tempo: mostrando dados lidos há 12 min`) (exemplo) | A mesma demora, com uma leitura boa por trás dos dados na tela. | Confira a rede, depois feche o painel e abra após 60 segundos, ou conecte-se de novo à sessão. |
 | `GitHub did not answer as expected: showing the last data` (`O GitHub não respondeu como esperado: mostrando os últimos dados`) | Uma chamada do `gh` falhou sem causa conhecida, ou a saída não pôde ser lida. Sem leitura boa ainda, a linha não tem idade. | Rode `gh issue list -R <owner>/<repo> --state open` à mão para ver o erro. |
 | `GitHub did not answer as expected: showing data last read 12 min ago` (`o GitHub não respondeu como esperado: mostrando dados lidos há 12 min`) (exemplo) | A mesma falha, com uma leitura boa por trás dos dados na tela. | Rode `gh issue list -R <owner>/<repo> --state open` à mão para ver o erro. |
 | `no GitHub remote for this repo` (`sem remote no GitHub para este repo`) | O repositório não tem remote no GitHub. | Confira com `git remote -v`. O remote deve apontar para `github.com`, ou para um alias SSH com `github` no nome. |
@@ -327,7 +325,7 @@ Fixo no código, não configurável:
 | `{count} session records could not be read` (`{count} registros de sessão não puderam ser lidos`) | Um arquivo de registro não foi lido, ou um campo de texto passa de 4096 caracteres. Para um registro, a linha diz `1 registro de sessão não pôde ser lido` (`1 session record could not be read` em inglês). Só arquivos `local_<id>.json` são lidos como registros; os outros arquivos da pasta, como `scheduled-tasks.json` e as marcas `deleted_<id>`, são ignorados. | O registro ruim é pulado e as outras sessões são mostradas. |
 | `git failed in this folder · sessions shown without branch` (`git falhou nesta pasta · sessões sem branch`) | O `git` falhou na pasta de uma sessão. | Confira se a pasta existe e se `git status` funciona lá. |
 | `This window is not a Desktop session: nothing to set` (`Esta janela não é uma sessão do Desktop: nada a definir`) | `/keepaway issue` foi rodado em uma janela sem registro do Desktop. | Rode o comando em uma janela de sessão do Desktop. |
-| O painel fica em `Loading the repo...` (`Carregando o repo...`) | A primeira consulta não terminou, ou foi abandonada após 30 s. | Aguarde uma consulta. O mod registra `poll skipped` quando há duas consultas abandonadas ainda rodando, e então não inicia outra até uma terminar. |
+| O painel fica em `Loading the repo...` (`Carregando o repo...`) | A primeira consulta não terminou, ou foi abandonada após 30 s. | Feche o painel e abra de novo após 60 segundos. O mod registra `poll skipped` quando há duas consultas abandonadas ainda rodando, e então não inicia outra até uma terminar. |
 | `Não foi possível ler o repo: estado desconhecido. Confira o remote com git remote -v, e o gh com gh auth login.` | Não foi possível ler o estado do repo. | Confira o remote com `git remote -v`, depois entre no gh com `gh auth login`. |
 | `gh sem login: rode gh auth login` | O `gh` não está logado. | Rode `gh auth login`. |
 
@@ -348,17 +346,17 @@ Limitações conhecidas, como o código se comporta hoje:
 | Categoria | Testes |
 |---|---|
 | Regras: leitura de remote, árvore de sessões, grupos de issues, linhas do tempo e detalhes dos eventos, projeção de registros, leitura do fuso UTC (`tests/model.test.ts`) | 129 |
-| Módulo de hooks: consulta, comando do painel, temporizadores, fechamento, fuso UTC do host, leitura das etapas do plano, corpos de commit e explicações das etapas (`tests/register.test.ts`) | 262 |
-| Faixa: linha de status, estados e botão Open (`tests/band.test.ts`) | 43 |
+| Módulo de hooks: consulta, comando do painel, conexão e desconexão, fechamento, fuso UTC do host, leitura das etapas do plano, corpos de commit e explicações das etapas (`tests/register.test.ts`) | 277 |
+| Faixa: linha de status, estados e botão Open (`tests/band.test.ts`) | 44 |
 | Painel: desenho do snapshot, relógio do host, datas de prazo, o acordeão Anteriores, a linha do tempo do desktop, a linha sob o cabeçalho e os blocos de milestone (`tests/pane.test.ts`) | 138 |
 | Idioma: dicionários em inglês e português do Brasil (`tests/i18n.test.ts`) | 11 |
 | Transições de turno da faixa (`tests/turn.test.ts`) | 8 |
 | Logo do repo: busca do arquivo, checagem da imagem e script de download do avatar (`tests/repo-logo.test.ts`) | 16 |
 | Resumo: limpeza do transcript, cortes, a varredura linear das tags e a linha condensada (`tests/summary.test.ts`) | 31 |
 | Etapas do plano: entradas de update_plan e TodoWrite, eventos, a etapa atual, o contexto da etapa e o pedido de explicação (`tests/steps.test.ts`) | 13 |
-| **Total** | **651** |
+| **Total** | **667** |
 
-Contagens de `claude plugin test plugins/keepaway-repo` na árvore 0.2.0-beta.26 (marcadores coloridos, 7 eventos, a linha sob o cabeçalho e os blocos de milestone): 651 aprovados, 0 falhas, 9 arquivos. A verificação de aparência (`scripts/keepaway-look-selftest.sh`) é um script de shell e não entra na contagem.
+Contagens de uma execução completa de `claude plugin test plugins/keepaway-repo` no macOS, na árvore 0.2.0-beta.26 com o Claude Code 2.1.358: 667 aprovados, 0 falhas, 9 arquivos. A verificação de aparência (`scripts/keepaway-look-selftest.sh`) é um script de shell e não entra na contagem.
 
 ## 🔧 Desenvolvimento
 

@@ -13,7 +13,12 @@ Commit hashes name the change in `git log`. Entries below the rename keep the na
 - **Version check**: a local release script names each place whose version differs from the plugin manifest, so mixed version strings cannot pass unnoticed.
 - **Docs check**: a local script checks that the privacy sections name every program the mod runs and every model call, so the docs cannot drift from the code unnoticed.
 
+### Documentation
+- **Install from this repository**: both READMEs now install the plugin from the marketplace this repository ships, in place of a folder on the author's machine.
+
 ### Changed
+- **Refresh on use, not on a timer**: the repository is read when the session is used: at once when a session starts with a window attached, and when a window attaches or the pane opens, at most once a minute (an opening skips that limit when the last read left a summary line or a step explanation unasked only because the pane was closed). Idle sessions make no GitHub calls. This breaks older setups in one way: the two environment settings for the poll interval are no longer read.
+- **Data age on the band**: once the repository data is older than two minutes, the band says how long ago it was read, except on the idle line after a turn.
 - **README banner matches the brand kit**: the README banner now shows the brand kit's current cover drawing, and both header files take the kit's and site's names.
 - **Fewer GitHub calls per poll**: the owner avatar takes one account call, and the issue view is one request that keeps the newest 30 comments; a pull request number still shows its details.
 - **Backoff after a GitHub rate limit**: after GitHub's rate limit the pane waits before it reads GitHub again, up to 15 minutes, and its error line says how old the data on screen is.
@@ -22,6 +27,7 @@ Commit hashes name the change in `git log`. Entries below the rename keep the na
 - **Issue command confirms and refreshes**: the issue command confirms the issue it set or cleared, and refreshes the band at once, with the pane closed too. The language command rejects extra words.
 
 ### Fixed
+- **Works from the Desktop app on a Mac**: the GitHub tool is also found at its usual install places when the app starts sessions with a short search path, and the Desktop session records and groups are read from the Mac folder.
 - **Long first prompts are cleaned faster**: a very long prompt no longer costs a noticeable pause on each read.
 - **Hardening**: the language setting falls back to the detected language when it cannot be read; prompt tags are removed from user text sent to the model; logo fetches use a portable base64 encoding; the look check also flags quoted colour codes.
 - **One model call per step across windows**: two windows of one repository no longer ask the model for the same condensed line or step explanation at once.
