@@ -46,7 +46,7 @@ where it differs from that record (section 9).
 
 1. `session.start` sets the language (a store that refuses the `lang` read falls back to the detected language and logs one line, #33), registers `/keepaway` and, when a surface is attached (`$.session.surfaces()` lists one), starts the band's tick (section 18); with none it stops it. It resets
    the band's turn to idle, drops the waiting flag, the agent run, the window issue (`thisIssue`, `thisIssueNumber`) and the
-   repo context (a failed repo read in the new session draws no old repo, st-6), and marks the snapshot stale. Then, when a surface is attached, it polls at once (a session with none polls nothing): the
+   repo context (a failed repo read in the new session draws no old repo, st-6), and marks the snapshot stale. Then, when a surface is attached, it polls at once (with none, the session start polls nothing): the
    poll is not held back by the cadence or by the time of the last poll, since that poll belongs to the previous session. A poll still in flight at that session.start is not skipped: the new session's poll starts when that one settles (state2-3). A `/keepaway issue` override set during a poll in flight is polled
    again the same way (st-5), and a poll asked for while abandoned polls fill every slot is queued until one settles (st-8). A reload (`/reload-plugins`) gives the module a new instance with no timers of its own: the engine drops the
    old timers, and `session.start` runs again for the changed hooks. If an instance finds its timers missing at a band draw (no
@@ -518,7 +518,7 @@ Done in the Claude Desktop with the mod installed, not by the build:
 - The press handle survives a redraw (`hooks/held.ts`), so the first click after a focus move still lands.
 - Redraws: each turn, tool and agent change invalidates `ui.render`. tool.call redraws are at most one per second; a call inside
   that second is drawn at its end. The repo data comes from the snapshot that section 3 refreshes on attach, pane open and session start,
-  never while detached. When the snapshot is older than 2 min, the band adds `updated <age>` (pt-BR
+  and there is no recurring poll (section 3 item 3). When the snapshot is older than 2 min, the band adds `updated <age>` (pt-BR
   `atualizado há <age>`, `band.updated`), except when an idle band already shows its turn's age. The band's tick (`BAND_TICK_MS`, 30 s) re-reads the agents, ends a turn that has run past `TURN_MAX_AGE_MS`, and invalidates `ui.render`
   on every tick while an agent runs, and otherwise by `bandRedrawDue`: on every tick while a turn runs, and on every second tick (each
   minute) while idle; a change in the agent count is drawn at once. A subagent's tool.call redraws the band (at most once per second,
