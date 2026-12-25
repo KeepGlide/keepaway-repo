@@ -9,7 +9,7 @@ import { actionIconEmoji } from '../hooks/action-icons'
 import { RECORD_MAX_BYTES, WAITING_WINDOW_MS } from '../hooks/model'
 import { TURN_MAX_AGE_MS } from '../hooks/turn'
 import { SUMMARY_RETRY_MS } from '../hooks/summary'
-import { TOOL_NAME_MAX, resetDesktopConfigCache, resetLegendMemory, resetLogoMemory, resetStepMemory, resetSummaryMemory } from '../hooks/register'
+import { TOOL_NAME_MAX, resetDesktopConfigCache, resetGhCommand, resetLegendMemory, resetLogoMemory, resetStepMemory, resetSummaryMemory } from '../hooks/register'
 import {
   AVATAR_FETCH_SCRIPT,
   LOGO_FOLDERS,
@@ -83,6 +83,7 @@ const SECRET_TITLE = 'Keep this secret title out of the log'
 // The Desktop config under HOME, read for its sidebar Groups.
 const DESKTOP_CONFIG_DIR = `${HOME}/.config/Claude`
 const DESKTOP_CONFIG_NAME = 'claude_desktop_config.json'
+const MAC_DESKTOP_DIR = `${HOME}/Library/Application Support/Claude`
 const DESKTOP_CONFIG_PATH = `${DESKTOP_CONFIG_DIR}/${DESKTOP_CONFIG_NAME}`
 // The store key of the repo's logo (the page of acme/app's GitHub remote).
 const LOGO_STORE_KEY = logoStoreKeyOf('github.com/acme/app')
@@ -92,6 +93,10 @@ type RawRecord = Record<string, unknown>
 type GhMode = 'ok' | 'missing' | 'timeout' | 'unreadable' | 'cut' | { exitCode: number; stderr: string }
 type StubOptions = {
   gh?: GhMode
+  // The one path gh starts from; every other gh is missing, by name included (the Desktop app's PATH on macOS).
+  ghAt?: string
+  // The Desktop folder of a Mac exists.
+  macDesktop?: boolean
   records?: RawRecord[]
   cliId?: string
   rootRemote?: string
@@ -255,6 +260,7 @@ function stubHost(on: On, options: StubOptions = {}): Host {
   resetSummaryMemory()
   resetStepMemory()
   resetLegendMemory()
+  resetGhCommand()
   const records = options.records ?? [OWN_RECORD]
   const host: Host = {
     argvs: [],
@@ -395,7 +401,9 @@ function stubHost(on: On, options: StubOptions = {}): Host {
     if (content === undefined || options.unreadable?.includes(event.path) === true) return refuse(`fs.read refused: ${event.path}`)
     return { value: content }
   })
-  on('fs.exists', (_$, event) => ({ value: files.has(event.path) || folders.has(event.path) }))
+  on('fs.exists', (_$, event) => ({
+    value: files.has(event.path) || folders.has(event.path) || (options.macDesktop === true && event.path === MAC_DESKTOP_DIR),
+  }))
   // The kit has no roster of attached clients: attach and detach keep one here, and session.surfaces lists its surfaces.
   const attachedSurfaces = new Map<string, string>()
   on('session.attach', (_$, e) => {
@@ -436,7 +444,9 @@ function stubHost(on: On, options: StubOptions = {}): Host {
       const alias = argv[2] ?? ''
       return valueOr(argv, processOutput(`user git\nhostname ${options.sshHosts?.[alias] ?? alias}\nport 22\n`))
     }
-    if (argv[0] === 'gh' && (options.gh === 'missing' || options.gh === 'timeout')) return refuse(REJECTION_OF[options.gh])
+    const isGh = argv[0] === 'gh' || argv[0]?.endsWith('/gh') === true
+    if (isGh && options.ghAt !== undefined && argv[0] !== options.ghAt) return refuse(REJECTION_OF.missing)
+    if (isGh && (options.gh === 'missing' || options.gh === 'timeout')) return refuse(REJECTION_OF[options.gh])
     if (argv[0] === 'glab') {
       if (options.glabTimesOut === true && argv[1] === '--version') return refuse(REJECTION_OF.timeout)
       return valueOr(argv, glabAnswerOf(argv, options))
@@ -447,7 +457,7 @@ function stubHost(on: On, options: StubOptions = {}): Host {
         ? valueOr(argv, processOutput('', 0, 'curl: (6) Could not resolve host'))
         : valueOr(argv, processOutput(options.avatarBase64))
     }
-    if (argv[0] === 'gh') {
+    if (isGh) {
       const answer = await ghAnswerOf(argv, options)
       return valueOr(argv, options.gh === 'cut' && answer !== undefined ? { ...answer, isStdoutTruncated: true } : answer)
     }
@@ -684,6 +694,46 @@ test('gh missing keeps the sessions and draws its line', async ($: Engine, on) =
   expect(drawn).toContain('gh not found: showing sessions only')
   expect(drawn).toContain('Fix disk full')
 })
+
+for (const path of [`${HOME}/.local/bin/gh`, '/opt/homebrew/bin/gh', '/usr/local/bin/gh']) {
+  test(`gh off the PATH is found at ${path}, and later calls go straight to it`, async ($: Engine, on) => {
+    const host = stubHost(on, { ghAt: path })
+    await startAttached($)
+    await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+    await host.clock.settle()
+    expect(await drawnPane($)).not.toContain('gh not found')
+    expect(host.logs.some(line => line.includes('gh missing'))).toBe(false)
+    expect(host.argvs.filter(argv => argv[0] === path).length).toBe(4)
+    const byName = ghCalls(host)
+    await useAfter($, host)
+    expect(host.argvs.filter(argv => argv[0] === path).length).toBe(8)
+    expect(ghCalls(host)).toBe(byName)
+  })
+}
+
+test('gh installed after a miss is found by the next poll', async ($: Engine, on) => {
+  const options: StubOptions = { gh: 'missing' }
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(await drawnPane($)).toContain('gh not found')
+  options.gh = 'ok'
+  options.ghAt = '/usr/local/bin/gh'
+  await useAfter($, host)
+  expect(await drawnPane($)).not.toContain('gh not found')
+})
+
+for (const [macDesktop, folder] of [[true, MAC_DESKTOP_DIR], [false, DESKTOP_CONFIG_DIR]] as const) {
+  test(`the Desktop records and config are read under ${folder}`, async ($: Engine, on) => {
+    const host = stubHost(on, { macDesktop, env: { KEEPAWAY_DESKTOP_SESSIONS: '' } })
+    await startAttached($)
+    await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+    await host.clock.settle()
+    expect(host.listed).toContain(`${folder}/claude-code-sessions`)
+    expect(host.listed).toContain(folder)
+  })
+}
 
 const GH_FAILURES: [string, GhMode, string][] = [
   ['gh-auth', { exitCode: 1, stderr: 'To get started with GitHub CLI, please run: gh auth login' }, 'gh is not signed in'],

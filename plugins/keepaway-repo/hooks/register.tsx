@@ -328,12 +328,21 @@ function heldFor(surface: RenderSurface, requestId: string): HeldButtons {
 
 // ---- Desktop records (read only) ----
 
+// The Desktop folder under HOME: macOS keeps it in Library/Application Support, Linux in .config. The macOS folder exists on
+// a Mac only, so finding it settles the platform; one that cannot be checked reads as absent.
+async function desktopFolderOf($: EngineInterface): Promise<string | undefined> {
+  const home = await $.env.get('HOME')
+  if (!home) return undefined
+  const mac = `${home}/Library/Application Support/Claude`
+  return (await $.fs.exists(mac).catch(() => false)) ? mac : `${home}/.config/Claude`
+}
+
 // The records root: KEEPAWAY_DESKTOP_SESSIONS when set (tests), else the Desktop folder under HOME.
 async function recordsRootOf($: EngineInterface): Promise<string | undefined> {
   const override = await $.env.get('KEEPAWAY_DESKTOP_SESSIONS')
   if (override) return override
-  const home = await $.env.get('HOME')
-  return home ? `${home}/.config/Claude/claude-code-sessions` : undefined
+  const folder = await desktopFolderOf($)
+  return folder ? `${folder}/claude-code-sessions` : undefined
 }
 
 // The Desktop config (claude_desktop_config.json) and its sidebar Groups, read for the group names and the session assignments only, when its mtime
@@ -350,8 +359,8 @@ export function resetDesktopConfigCache(): void {
 }
 
 async function desktopConfigPathOf($: EngineInterface): Promise<string | undefined> {
-  const home = await $.env.get('HOME')
-  return home ? `${home}/.config/Claude/claude_desktop_config.json` : undefined
+  const folder = await desktopFolderOf($)
+  return folder ? `${folder}/claude_desktop_config.json` : undefined
 }
 
 // The listing entry of a file in its folder, undefined when the file is not there. A failed listing rejects: that is an error,
@@ -1844,9 +1853,42 @@ function ghFailureKind(error: PaneError, stderr = ''): string {
   return 'other'
 }
 
+// The gh that last started. The Desktop app on macOS runs with a PATH that has neither Homebrew nor ~/.local/bin, so a
+// signed-in gh can be there and still not start by name. A miss is never kept: gh installed later is found on the next call.
+let ghCommand = 'gh'
+
+// Forgets the gh that was found. The tests call it before each host starts.
+export function resetGhCommand(): void {
+  ghCommand = 'gh'
+}
+
+async function ghCommandsOf($: EngineInterface): Promise<string[]> {
+  const home = await $.env.get('HOME')
+  const own = home ? [`${home}/.local/bin/gh`] : []
+  return [...new Set([ghCommand, 'gh', ...own, '/opt/homebrew/bin/gh', '/usr/local/bin/gh'])]
+}
+
+// Runs gh by name, then at each known install path while the one before is missing. Any other failure is the call's answer.
+// The docs check cannot read a binary held in a variable, so the next line names it (scripts/keepaway-docs-check.sh).
+// docs-check binary: ghPath = gh
+async function startGh($: EngineInterface, argv: readonly string[], cwd: string) {
+  let missing: unknown
+  for (const ghPath of await ghCommandsOf($)) {
+    try {
+      const run = await $.process.run([ghPath, ...argv], { cwd, timeoutMs: GH_TIMEOUT_MS })
+      ghCommand = ghPath
+      return run
+    } catch (error) {
+      if (ghStartError(error) !== 'gh-missing') throw error
+      missing = error
+    }
+  }
+  throw missing
+}
+
 async function runGh($: EngineInterface, argv: readonly string[], cwd: string): Promise<GhOutcome> {
   try {
-    const run = await $.process.run(['gh', ...argv], { cwd, timeoutMs: GH_TIMEOUT_MS })
+    const run = await startGh($, argv, cwd)
     if (run.exitCode !== 0) {
       const error = ghExitError(run.stderr)
       return { ok: false, error, kind: ghFailureKind(error, run.stderr), missing: NO_SUCH_ISSUE.test(run.stderr) }

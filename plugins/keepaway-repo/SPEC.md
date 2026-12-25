@@ -68,7 +68,7 @@ where it differs from that record (section 9).
    2. GitHub (4 gh calls, in parallel): milestones, open issues, open PRs, milestone totals (section 4).
    3. Desktop records: the records folder is listed to depth 2; only `local_<id>.json` files are records, and other files in the folder (for example `scheduled-tasks.json` and `deleted_<id>` tombstones) are ignored; files over 2 MiB are skipped; a file is read again only when
       its size or mtime changed. Records that fail to parse are counted.
-   3b. Desktop Groups (`readDesktopGroups`, `parseDesktopGroups`): `$HOME/.config/Claude/claude_desktop_config.json`, found by one
+   3b. Desktop Groups (`readDesktopGroups`, `parseDesktopGroups`): `claude_desktop_config.json` in the Desktop folder (section 14), found by one
       `$.fs.list` of its folder per poll. Only `preferences.epitaxyPrefs["dframe-group-scopes"][<scope>].groups[{id, name}]` and
       `.assignments["code:local_<uuid>"] → groupId` are taken. The file is read again only when its mtime changes. A file over
       4 MiB, one that cannot be parsed, a failed read and a failed listing keep the last Groups read; a missing file or an
@@ -121,7 +121,9 @@ where it differs from that record (section 9).
 
 ## 4. The gh and git calls per poll
 
-gh calls (argv arrays, no shell; cwd is the repo root; timeout 15 s each):
+gh calls (argv arrays, no shell; cwd is the repo root; timeout 15 s each). gh is started by name; when it is missing, at
+`$HOME/.local/bin/gh`, `/opt/homebrew/bin/gh` and `/usr/local/bin/gh`, in that order, because the Desktop app on macOS runs with a
+PATH that has neither Homebrew nor `~/.local/bin`. The one that starts is used first by later calls; a miss is never kept:
 
 | # | Argv | When | Gives |
 |---|---|---|---|
@@ -223,7 +225,7 @@ Each line is drawn above the groups, in the language of the pane. The sessions a
 
 | Error | Line (en) | When |
 |---|---|---|
-| `gh-missing` | gh not found: showing sessions only | gh cannot start (ENOENT) |
+| `gh-missing` | gh not found: showing sessions only | gh cannot start (ENOENT) by name nor at any known path (section 4) |
 | `gh-auth` | gh is not signed in: run gh auth login (pt-BR `gh sem login: rode gh auth login`) | gh exits non-zero with a login message |
 | `gh-rate-limit` | GitHub rate limit: showing the last data (with a good read behind it: GitHub rate limit: showing data last read `{age}`) | gh reports the API rate limit; the previous data is kept, `stale` set, and the GitHub backoff starts |
 | `gh-timeout` | GitHub did not answer in time (with a good read behind it: `… showing data last read {age}`) | the 15 s timeout |
@@ -363,7 +365,7 @@ scale as the rows: `just now` (pt-BR `agora`) under one minute, then `N min ago`
 
 ## 14. Environment overrides (tests)
 
-- `HOME`: the records root (`$HOME/.config/Claude/claude-code-sessions`).
+- `HOME`: the Desktop folder, `$HOME/Library/Application Support/Claude` when it exists (macOS), else `$HOME/.config/Claude`; the records root is its `claude-code-sessions`.
 - `KEEPAWAY_DESKTOP_SESSIONS`: the records root (tests).
 - `KEEPAWAY_POLL_MS`: removed. There is no recurring poll to set.
 - `KEEPAWAY_BAND_POLL_MS`: removed. The closed-pane cadence it set is gone; nothing polls without a use of the session.
