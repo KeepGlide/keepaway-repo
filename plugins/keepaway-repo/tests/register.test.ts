@@ -1933,7 +1933,7 @@ test('two agents still running draw the working icon with 2 agents, and the idle
 })
 
 test('a repo whose only remote is named github is read from it: the poll runs and the pane names no missing remote', async ($: Engine, on) => {
-  const host = stubHost(on, { noOrigin: { name: 'github', url: 'git@github-claude-global:acme/app.git' } })
+  const host = stubHost(on, { noOrigin: { name: 'github', url: 'git@github-work:acme/app.git' } })
   await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
@@ -2036,7 +2036,7 @@ test('F02: a failed session.repo read keeps the last repo context: the poll goes
 })
 
 test('F02: a git timeout reading the origin keeps the last repo context: no no-remote line', async ($: Engine, on) => {
-  const options: StubOptions = { noOrigin: { name: 'github', url: 'git@github-claude-global:acme/app.git' } }
+  const options: StubOptions = { noOrigin: { name: 'github', url: 'git@github-work:acme/app.git' } }
   const host = stubHost(on, options)
   await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
