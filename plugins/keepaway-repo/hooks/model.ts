@@ -133,19 +133,17 @@ export function milestonePageOf(repoPage: string | null, number: number | null):
   return PAGE_URL.test(page) ? page : null
 }
 
-// A C0 or C1 control character (the escape character included): a terminal acts on it. Also a format character (Unicode
-// category Cf, bidi overrides and isolates included), which reorders what the terminal shows; the zero width joiner stays,
-// emoji sequences need it.
-const isControlCharacter = (character: string): boolean => {
-  const code = character.codePointAt(0) ?? 0
-  return code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code !== 0x200d && /\p{Cf}/u.test(character))
-}
+// The C0, DEL and C1 control characters (the escape character included): a terminal acts on them. Also the format characters
+// (Unicode category Cf, bidi overrides and isolates included), which reorder what the terminal shows; the zero width joiner
+// stays, emoji sequences need it.
+const CONTROL_CHARACTERS = /(?!\u200d)[\p{Cc}\p{Cf}]/gu
 
 // One line of text as the pane may draw it: every control character becomes a space (so no terminal acts on it), runs
 // of whitespace collapse, the ends are trimmed, and the text is capped at max characters, the last one an ellipsis.
 export function plain(text: string, max: number): string {
-  const spaced = Array.from(text, character => (isControlCharacter(character) ? ' ' : character)).join('')
-  const cleaned = spaced.replace(/\s+/g, ' ').trim()
+  const cleaned = text.replace(CONTROL_CHARACTERS, ' ').replace(/\s+/g, ' ').trim()
+  // A string has at least as many code units as characters, so a short one needs no split.
+  if (cleaned.length <= max) return cleaned
   const characters = Array.from(cleaned)
   return characters.length <= max ? cleaned : `${characters.slice(0, max - 1).join('')}…`
 }

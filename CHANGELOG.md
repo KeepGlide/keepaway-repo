@@ -22,6 +22,7 @@ Commit hashes name the change in `git log`. Entries below the rename keep the na
 - **Issue command confirms and refreshes**: the issue command confirms the issue it set or cleared, and refreshes the band at once, with the pane closed too. The language command rejects extra words.
 
 ### Fixed
+- **Long first prompts are cleaned faster**: a very long prompt no longer costs a noticeable pause on each read.
 - **Hardening**: the language setting falls back to the detected language when it cannot be read; prompt tags are removed from user text sent to the model; logo fetches use a portable base64 encoding; the look check also flags quoted colour codes.
 - **One model call per step across windows**: two windows of one repository no longer ask the model for the same condensed line or step explanation at once.
 - **Window issue stops re-asking GitHub**: a window whose issue GitHub cannot find, or a closed issue outside the open list, is no longer fetched on every poll and shows no failure.
