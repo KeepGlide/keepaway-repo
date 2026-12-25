@@ -23,7 +23,7 @@ where it differs from that record (section 9).
 | File | Role |
 |---|---|
 | `.claude-plugin/plugin.json`, `hooks/hooks.json` | Manifest; the hooks module is `hooks/register.tsx`. |
-| `hooks/register.tsx` | The only module that calls `$`: the poll timer, the atoms, the `/keepaway` command, the close; the context ancestors (`ancestorsOf`) and the Desktop config read (`readDesktopGroups`). |
+| `hooks/register.tsx` | The only module that calls `$`: the refresh on use, the band tick, the atoms, the `/keepaway` command, the close; the context ancestors (`ancestorsOf`) and the Desktop config read (`readDesktopGroups`). |
 | `hooks/model.ts` | Pure rules: remote parsing, session-to-issue mapping, session tree with its groups (`parseDesktopGroups`, `familyOf`, `groupOf`, `cutAcrossGroups`, `sortTops`, `nearestKeptAncestorOf`), issue groups, timelines, state, record projection. |
 | `hooks/steps.ts` | The plan steps' pure rules (section 22): update_plan and TodoWrite inputs from new transcript lines become step events and the current step. `hooks/register.tsx` reads the bytes. |
 | `hooks/summary.ts` | The session summary's pure rules (section 21): the first prompt of a transcript head, cleaned and cut to 93 characters, and the transcript folder of a session. `hooks/register.tsx` reads the transcript. |
@@ -44,18 +44,23 @@ where it differs from that record (section 9).
 
 ## 3. Data flow
 
-1. `session.start` sets the language (a store that refuses the `lang` read falls back to the detected language and logs one line, #33), registers `/keepaway`, drops the old timer and starts the band's tick (section 18). It resets
+1. `session.start` sets the language (a store that refuses the `lang` read falls back to the detected language and logs one line, #33), registers `/keepaway` and, when a surface is attached (`$.session.surfaces()` lists one), starts the band's tick (section 18); with none it stops it. It resets
    the band's turn to idle, drops the waiting flag, the agent run, the window issue (`thisIssue`, `thisIssueNumber`) and the
-   repo context (a failed repo read in the new session draws no old repo, st-6), and marks the snapshot stale. Then it starts the window's timer at its cadence and polls at once: the
+   repo context (a failed repo read in the new session draws no old repo, st-6), and marks the snapshot stale. Then, when a surface is attached, it polls at once (a session with none polls nothing): the
    poll is not held back by the cadence or by the time of the last poll, since that poll belongs to the previous session. A poll still in flight at that session.start is not skipped: the new session's poll starts when that one settles (state2-3). A `/keepaway issue` override set during a poll in flight is polled
    again the same way (st-5), and a poll asked for while abandoned polls fill every slot is queued until one settles (st-8). A reload (`/reload-plugins`) gives the module a new instance with no timers of its own: the engine drops the
    old timers, and `session.start` runs again for the changed hooks. If an instance finds its timers missing at a band draw (no
-   `session.start` ran in it), the draw schedules `ensureTimers` through the clock, which starts the tick and, when no poller runs,
-   the poll at the cadence. Starting is idempotent: a running timer is never started twice.
-2. `/keepaway open` (or `/keepaway` with no verb) calls `$.ui.open` for the pane. A placed pane starts the timer and polls
-   at once when the snapshot is older than one interval.
-3. `$.clock.every` runs `startPoll` at the cadence of the open flag: 60 s while the pane is open, 5 min (`KEEPAWAY_BAND_POLL_MS`)
-   while it is closed. A poll that is still running starts nothing (`polling` flag). A poll not settled after 30 s (`POLL_DEADLINE_MS` in `hooks/register.tsx`) is abandoned: it is failed and the flag is released, so a newer poll may start beside it. Its late result still writes unless a newer poll has already written (`writtenSeq`); a result that is dropped reaches neither the snapshot, the GitHub memory, the override prune nor the last repo context. At most 2 abandoned polls run at once (`MAX_ABANDONED_POLLS`); a poll tick past that logs `poll skipped` and starts nothing.
+   `session.start` ran in it), the draw starts the band tick through the clock. A draw starts no repo poll. Starting is idempotent:
+   a running tick is never started twice.
+2. `/keepaway open` (or `/keepaway` with no verb) calls `$.ui.open` for the pane. A placed pane refreshes once per opening (`startIfOpen`); a pane the
+   engine does not place refreshes once a render places it. The refresh goes through `refreshForUse` (throttled by `USAGE_REFRESH_MS`),
+   except when the last poll left a condensed line or a step explanation unasked only because the pane was closed (it was not stored, running or waiting to retry): then the opening ignores the throttle and
+   polls at once, or queues behind a poll in flight, so those load. At most one poll is added per opening.
+3. There is no recurring poll and no interval timer. The repo is read when the session is used: `refreshForUse` runs on
+   `session.attach` and on the pane's opening (item 2), and starts one poll at most per `USAGE_REFRESH_MS` (60 s), and none while a poll is
+   in flight. A `session.start` with a surface polls at once, outside that limit (item 1). Opening the pane counts as use whether or not a
+   surface is listed as attached. With none listed, a `session.start`, a `/keepaway issue` and a written summary line start no poll (a
+   poll already queued still runs). A poll that is still running starts nothing (`polling` flag). A poll not settled after 30 s (`POLL_DEADLINE_MS` in `hooks/register.tsx`) is abandoned: it is failed and the flag is released, so a newer poll may start beside it. Its late result still writes unless a newer poll has already written (`writtenSeq`); a result that is dropped reaches neither the snapshot, the GitHub memory, the override prune nor the last repo context. At most 2 abandoned polls run at once (`MAX_ABANDONED_POLLS`); a queued poll that finds both slots taken logs `poll skipped` and starts nothing, and a use (`refreshForUse`) starts nothing.
 4. A poll (`buildSnapshot`, one atom write, then `ui.invalidate`):
    1. Repo: `$.session.repo()` gives the root and the origin remote; when it names none (the engine reads origin only), the repo's
       remote is the first remote `git remote` lists (`remoteUrlOf`: origin when present, else the first by name, so a repo whose
@@ -112,7 +117,7 @@ where it differs from that record (section 9).
       errors, `stale`, `truncated`, `truncatedLimits` (section 8).
 5. `ui.render` draws the snapshot. Rendering reads the atom only; it calls no `$.process` and no `$.fs`. The band row above the prompt
    (section 18) reads the same atom and the open flag.
-6. `ui.close` clears the open flag and moves the timer to the band's cadence: a closed pane polls every 5 minutes, never each minute.
+6. `ui.close` clears the open flag and the pane's refresh flag, so the next opening refreshes once. Nothing else runs on close.
 
 ## 4. The gh and git calls per poll
 
@@ -140,11 +145,11 @@ common dir (cached per common dir; a not-a-repository answer is cached as no rem
 without an engine origin asks the same way on each poll. `symbolic-ref --quiet --short refs/remotes/origin/HEAD` and `log -5 --format=%H%x09%ct%x09%s%x1f%b%x1e <default>..HEAD` per
 kept session with a branch; the log is parsed from git's output as it comes, not trimmed, so a commit with an empty subject still counts. Records end with `\x1e` and the body follows `\x1f` (section 24); output with no `\x1e` is read one commit per line, with no body.
 
-Budget: four gh calls per minute while the pane is open, plus the fifth call (the issue view, `gh api graphql`) while this window maps to an issue. While the pane
-is closed: four gh calls every 5 minutes (`KEEPAWAY_BAND_POLL_MS`), plus the fifth call when mapped, so at most 5 gh calls per 5
-minutes per window, and one poll at session start (and one more when a session.start or a `/keepaway issue` landed during a poll in flight, or while abandoned polls filled every slot). Git is local.
+Budget: four gh calls per poll, plus the fifth call (the issue view, `gh api graphql`) while this window maps to an issue. There is no
+recurring poll, and with no use there is no gh call. Polls run on attach and on pane open (`refreshForUse`, at most one per 60 s;
+opening the pane counts as use with or without a listed surface, and an opening may skip the limit, section 3 item 2), at once on a session start with a surface (and one more when a session.start or a `/keepaway issue` landed during a poll in flight, or while abandoned polls filled every slot). Git is local.
 
-GitHub backoff: a poll in which gh reports the API rate limit starts a wait before the next GitHub read. The first wait is 2 min; each further limited poll doubles it, up to a 15 min ceiling (`RATE_LIMIT_WAIT_MS`, `RATE_LIMIT_WAIT_MAX_MS`). Until the retry time no poll calls gh: the four reads are skipped and the last good data is drawn with the `gh-rate-limit` line. Both the window's timer and a pane open wait for the retry time, so no path waits longer than the ceiling. A poll whose four reads all answer clears the wait. The wait lives in module memory only (no store key). The sessions and the local data keep refreshing during the wait.
+GitHub backoff: a poll in which gh reports the API rate limit starts a wait before the next GitHub read. The first wait is 2 min; each further limited poll doubles it, up to a 15 min ceiling (`RATE_LIMIT_WAIT_MS`, `RATE_LIMIT_WAIT_MAX_MS`). Until the retry time no poll calls gh: the four reads are skipped and the last good data is drawn with the `gh-rate-limit` line. Every path that polls waits for the retry time, so none waits longer than the ceiling. A poll whose four reads all answer clears the wait. The wait lives in module memory only (no store key). The sessions and the local data keep refreshing during the wait.
 
 Logo lookups (section 11) are not poll calls: a repo's logo is looked up once per repo per TTL (24 h for a logo or none, 1 h after a failed lookup), never on each poll, and a lookup on github.com makes at most three `gh api repos/OWNER/NAME/contents/<path>` calls (`GITHUB_LOGO_CALLS`: the root's `logo.png`, `logo.jpg`, `logo.jpeg`), stopping at the first logo; with no logo found, a GitHub repo's lookup asks `gh api users/<owner>` once, for its type and its avatar URL (an avatar is drawn only for an organization), and its avatar fetch is one curl call (section 11), not a gh call. Every logo gh and glab call runs from the window's root (the repo checkout), not from the session's folder (#30); the checkout's logo folders are listed locally from the session's folder, at no gh cost.
 
@@ -360,8 +365,8 @@ scale as the rows: `just now` (pt-BR `agora`) under one minute, then `N min ago`
 
 - `HOME`: the records root (`$HOME/.config/Claude/claude-code-sessions`).
 - `KEEPAWAY_DESKTOP_SESSIONS`: the records root (tests).
-- `KEEPAWAY_POLL_MS`: the poll interval while the pane is open, at least 1000 ms (tests); an invalid value falls back to the default 60000 (sp-5, tested).
-- `KEEPAWAY_BAND_POLL_MS`: the poll interval while the pane is closed, at least 1000 ms (tests). The default is 300000.
+- `KEEPAWAY_POLL_MS`: removed. There is no recurring poll to set.
+- `KEEPAWAY_BAND_POLL_MS`: removed. The closed-pane cadence it set is gone; nothing polls without a use of the session.
 
 ## 15. Test protocol
 
@@ -374,7 +379,7 @@ Run from the mod folder:
 3. `scripts/keepaway-look-check.sh`: exit 0 means no hex colour, colour function or emoji in `hooks/*.ts(x)` except `logo.ts` and
    `keepglide.ts`, the two marks (the KeepAway Repo product mark and the KeepGlide mark), and `action-icons.ts`, which is exempt from the emoji scan only (it holds every emoji of KeepAway Repo). `scripts/keepaway-look-selftest.sh` runs the gate on a copy and checks those cases.
 4. `agentic-mod-release-tool.sh keepaway-repo --check` must pass before the mod is installed (CLAUDE.md rule 6a).
-   The mod is published as 0.2.0-beta.26 and installed from `sophia-mods` (README, Installation).
+   The mod is installed from this repository's marketplace (README, Installation).
 
 Limits of the tests: the pane draws with the real clock, so age texts are checked by pattern; no test calls the real GitHub
 or reads a real record. The clock tests pass a fixed offset (`clockOf`, `dateOf`, `parseUtcOffset`) and do not depend on the zone the test process runs in; the register test answers `date +%z` through the process stub, including a refused call.
@@ -417,12 +422,13 @@ or reads a real record. The clock tests pass a fixed offset (`clockOf`, `dateOf`
 | Repo logo lifetime | 24 h for a logo or none (`LOGO_TTL_MS`); 1 h after a failed lookup (`LOGO_RETRY_MS`) |
 | ssh alias lookup | one `ssh -G <alias>` per alias per window, 5 s (`SSH_TIMEOUT_MS`); a failure keeps the alias (section 16) |
 | Repo logo markup | 131072 characters (the Svg element's limit); the raster rules are in section 11 |
-| Band poll while the pane is closed | 5 min (`KEEPAWAY_BAND_POLL_MS`) |
+| Recurring repo poll | none; polls only through `refreshForUse` (section 3) |
+| Usage refresh throttle | one poll per 60 s (`USAGE_REFRESH_MS`), none while a poll is in flight (section 3) |
 | Band redraws for tool calls | 1 per second (a trailing redraw carries the last tool of a burst) |
 | gh timeout / git timeout | 15 s / 5 s |
 | Poll deadline | 30 s (F07, `POLL_DEADLINE_MS`): a poll past it is abandoned; its late result writes unless a newer poll has written (R2-04) |
-| Abandoned polls running at once | 2 (`MAX_ABANDONED_POLLS`); a poll tick past that logs `poll skipped` and starts nothing |
-| Desktop config | 4 MiB; read only when its mtime changes; one `$.fs.list` of `$HOME/.config/Claude` per poll |
+| Abandoned polls running at once | 2 (`MAX_ABANDONED_POLLS`); a queued poll that finds both slots taken logs `poll skipped` and starts nothing |
+| Desktop config | 4 MiB; read only when its mtime changes; one `$.fs.list` of the Desktop folder (section 14) per poll |
 | Family walk | 8 hops per listed session (`familyOf`); every walk up the records' parent links keeps a seen set (`familyOf`, `nearestKeptAncestorOf`, `addAncestors`, `ancestorsOf`); the walks over the drawn links run after the cycles are cut |
 
 gh is called with `--repo owner/name` and no host (`hooks/register.tsx`), so gh's default host answers (github.com unless gh is configured
@@ -442,7 +448,7 @@ Done in the Claude Desktop with the mod installed, not by the build:
 3. The session title opens its session; the `#n` in the breadcrumb and the GitHub line open the issue page in the browser.
 4. The first click on the highlighted block works (a block that grows must not swallow the first click on a button below it).
 5. `/keepaway issue 106` in this window: the window's breadcrumb and details change after the next poll.
-6. Pane closed: no `gh` process runs (watch the process list for 2 minutes).
+6. Detached session: no `gh` process runs and no band tick runs (watch the process list for 2 minutes with no client attached).
 7. The band above the prompt: drawn on the desktop and the terminal with the pane closed; its button reads Open and presses to
    the pane; with the pane open it reads Show; hotkey 2 from an empty composer opens the pane.
 8. Groups: each Desktop sidebar Group labels its sessions with the sidebar's name (plain text); every other session sits
@@ -504,17 +510,18 @@ Done in the Claude Desktop with the mod installed, not by the build:
   when the window maps to no issue; `no GitHub remote` when the window has no remote; nothing before the first poll. `#<n>` alone when
   the issue's details are missing (its milestone is then unknown); `no milestone · #<n>` when the details are known and the issue has no milestone (ux-1).
 - Button: `Open` (`Abrir`) while the pane is closed, `Show` (`Mostrar`) while it is open; hotkey `2` (digit `1` is left to another mod's band). Its press
-  runs the same code as `/keepaway open`: it opens and focuses the pane, and resumes the timer at the pane's cadence. On the desktop
+  runs the same code as `/keepaway open`: it opens and focuses the pane, and refreshes once for that opening. On the desktop
   the KeepGlide mark (`renderKeepGlide`, 18 px) sits immediately before the button; the terminal draws no picture.
 - The press handle survives a redraw (`hooks/held.ts`), so the first click after a focus move still lands.
 - Redraws: each turn, tool and agent change invalidates `ui.render`. tool.call redraws are at most one per second; a call inside
-  that second is drawn at its end. The repo data comes from the snapshot the timer keeps fresh (section 3): every minute while the
-  pane is open, every 5 minutes while it is closed. The band's tick (`BAND_TICK_MS`, 30 s) re-reads the agents, ends a turn that has run past `TURN_MAX_AGE_MS`, and invalidates `ui.render`
+  that second is drawn at its end. The repo data comes from the snapshot that section 3 refreshes on attach, pane open and session start,
+  never while detached. When the snapshot is older than 2 min, the band adds `updated <age>` (pt-BR
+  `atualizado há <age>`, `band.updated`), except when an idle band already shows its turn's age. The band's tick (`BAND_TICK_MS`, 30 s) re-reads the agents, ends a turn that has run past `TURN_MAX_AGE_MS`, and invalidates `ui.render`
   on every tick while an agent runs, and otherwise by `bandRedrawDue`: on every tick while a turn runs, and on every second tick (each
   minute) while idle; a change in the agent count is drawn at once. A subagent's tool.call redraws the band (at most once per second,
   `redrawForTool`); the main loop's tool.call names its tool.
 - Reads the atoms, the snapshot and the clock only. A render starts no poll itself and calls no `$.process` or `$.fs`; a render that
-  finds the timers missing schedules `ensureTimers` through the clock (section 3), as the pane's draw does.
+  finds the band tick missing starts it through the clock.
 - Look gate (`scripts/keepaway-look-check.sh`): `logo.ts` and `keepglide.ts` are exempt from its checks (they hold the brand
   colours); `action-icons.ts` is exempt from the emoji scan only: it is the one module of every emoji (section 19), and its SVG icons take `currentColor`.
 - Limits: the engine exposes no tool-finished event in this build, so the band keeps the last tool of the turn until the turn ends.
@@ -679,7 +686,8 @@ newest at the top, each event on one side of it, alternating.
   characters). Only that line is stored, under the store key `explains` (`<session id>|<at>|<step text>` -> `{ text, at }`, the 500 newest
   kept), so a window opened later draws it with no call. Only a session's 7 newest steps are asked (`EXPLAIN_NEWEST`), so 64 sessions stay under
   the store's 500. At most 2 calls start per poll, never two for one step, never for the step in progress; the call never blocks the poll, and
-  its line is drawn on the next poll (a poll of its own would spend the gh budget). A failure keeps the title alone, is logged once
+  its line is put in the drawn snapshot and redrawn as soon as it is stored, with no poll (one of its own would spend the gh budget); a
+  poll still running writes it too. A failure keeps the title alone, is logged once
   (`step explanation failed (<reason>)`) and pauses every explanation for `SUMMARY_RETRY_MS`. No call is made while the pane is closed or
   the summary setting is off (section 21).
 - PR and session events have no explanation: their title says it all.

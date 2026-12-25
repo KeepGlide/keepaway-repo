@@ -8,7 +8,7 @@
 import type { On } from 'claude-code'
 import { expect, mock, test, type Engine } from 'claude-code/testing'
 import { ACTION_ICON_SIZE, actionIconEmoji, actionIconSvg, type ActionIconKey } from '../hooks/action-icons'
-import { bandContextWords, bandStatusWords, bandErrorWords, bandWordsText, renderBand, type BandTurn, type BandView, type BandWord } from '../hooks/band'
+import { bandContextWords, bandStatusWords, bandErrorWords, bandUpdatedWords, bandWordsText, renderBand, type BandTurn, type BandView, type BandWord } from '../hooks/band'
 import { heldButtons } from '../hooks/held'
 import { KEEPGLIDE_ALT } from '../hooks/keepglide'
 import { turnEnded, turnStarted, turnToolNamed } from '../hooks/turn'
@@ -140,6 +140,16 @@ const stateIconOn = (surface: 'desktop' | 'terminal', icon: ActionIconKey): stri
 
 // A text as it reads inside the JSON of the drawn tree (the quotes and backslashes escaped), without its outer quotes.
 const jsonTextOf = (text: string): string => JSON.stringify(text).slice(1, -1)
+
+test('the data age reads as updated only when older than 2 min, and an idle band with its turn age shows none', () => {
+  const IDLE_NO_TURN: BandTurn = { startedAt: null, endedAt: null, tool: null }
+  const stale = NOW - 3 * MINUTE
+  expect(lineOf(bandUpdatedWords(view({ fetchedAt: stale, turn: IDLE_NO_TURN })))).toBe('updated 3 min ago')
+  expect(lineOf(bandUpdatedWords(view({ lang: 'pt', fetchedAt: stale, turn: IDLE_NO_TURN })))).toBe('atualizado há 3 min')
+  expect(bandUpdatedWords(view({ fetchedAt: NOW - 2 * MINUTE, turn: IDLE_NO_TURN }))).toEqual([])
+  expect(bandUpdatedWords(view({ fetchedAt: null, turn: IDLE_NO_TURN }))).toEqual([])
+  expect(bandUpdatedWords(view({ fetchedAt: stale, turn: { startedAt: null, endedAt: NOW - MINUTE, tool: null } }))).toEqual([])
+})
 
 test('the running status is the working icon alone, then the tool, the agents and the elapsed time, in each language', () => {
   expect(bandStatusWords(view({ turn: RUNNING, agents: 2 }))[0]).toEqual({ icon: 'working', text: '' })

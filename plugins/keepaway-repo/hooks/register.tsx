@@ -1,4 +1,4 @@
-// The hooks module of the KeepAway Repo pane: the poll timer, the atoms the pane draws, the /keepaway command and the close
+// The hooks module of the KeepAway Repo pane: the refresh on use, the band tick, the atoms the pane draws, the /keepaway command and the close
 // of the pane. The only module that calls $ (repo-work-pane-design-spec.md 3.3). The pure rules are in model.ts, the text in i18n.ts, and
 // pane.tsx draws from the snapshot alone. Nothing here logs or stores a record's content, a remote URL or a title.
 import { atom, read, update } from 'claude-code'
@@ -93,14 +93,11 @@ import type {
 
 const PANE = 'repo-work'
 const COMMAND = 'keepaway'
-// The poll cadence while the pane is open (repo-work-pane-design-spec.md 2.5); KEEPAWAY_POLL_MS overrides it for tests.
-const POLL_MS = 60_000
-// The slow cadence while the pane is closed, which keeps the band's repo data fresh; KEEPAWAY_BAND_POLL_MS overrides it.
-const BAND_POLL_MS = 300_000
+// A use of the session (a client attaches, the pane opens, a session starts with a surface) refreshes the repo data at most once per
+// USAGE_REFRESH_MS. There is no recurring poll.
+const USAGE_REFRESH_MS = 60_000
 // The band's own redraw tick: it redraws the elapsed and idle times between the events that change them (bandRedrawDue).
 const BAND_TICK_MS = 30_000
-// Both overrides are never below MIN_POLL_MS.
-const MIN_POLL_MS = 1_000
 // The band redraws for tool calls at most once per TOOL_REDRAW_MS (SPEC section 18).
 const TOOL_REDRAW_MS = 1_000
 // A session shows when it was active this recently, or when its branch has an open PR (repo-work-pane-design-spec.md D2).
@@ -131,8 +128,8 @@ const MEMBERSHIP_SCAN_FACTOR = 4
 // A poll not settled after this long is abandoned (F07): its flag is freed, so a newer poll may start. Its late result still writes
 // unless a newer poll has written (R2-04). Every call has its own timeout (GH_TIMEOUT_MS, GIT_TIMEOUT_MS).
 const POLL_DEADLINE_MS = 30_000
-// The abandoned polls that may still run at once. Past this count the next poll is skipped with a log line, so a real hang
-// cannot leak a promise chain every cadence.
+// The abandoned polls that may still run at once. Past this count a queued poll is skipped with a log line, so a real hang
+// cannot leak a promise chain on every use.
 const MAX_ABANDONED_POLLS = 2
 // An override older than this is dropped on the next poll, as is one whose session no record lists (S6).
 const OVERRIDE_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -234,12 +231,14 @@ let abandonedPolls = 0
 // The agent reads started, and the number of the last one that wrote: a read that finishes after a newer one wrote is discarded.
 let agentReadsStarted = 0
 let agentReadsWritten = 0
-// When the last poll started, failed or not: the cadence counts from it, so a failing poll is not repeated on each render (R2-03).
+// When the last poll started, failed or not: USAGE_REFRESH_MS counts from it, so a failing poll is not repeated on each use (R2-03).
 let attemptedAt = Number.NEGATIVE_INFINITY
-// The window's poll timer (its cadence is pollerMs) and the tool-call redraw clock of the band.
-let poller: Timer | undefined
-let pollerMs = 0
+// Set when the last poll left a condensed line or a step explanation unasked only because the pane was closed.
+let skippedForClosedPane = false
+// The band's own redraw clock: running only while a surface is attached, since the band is drawn only then.
 let bandTick: Timer | undefined
+// The open pane asks for its refresh once per opening (startIfOpen); a close clears it.
+let paneRefreshed = false
 let bandTicks = 0
 let toolRedrawAt = Number.NEGATIVE_INFINITY
 let toolRedrawPending = false
@@ -1107,7 +1106,7 @@ function startBrief($: EngineInterface, sessionId: string, prompt: string, now: 
       }
       await storeBriefOf($, sessionId, { text, at: await $.clock.now() })
       rememberBriefOf(sessionId, text)
-      if (await read($, openAtom)) repollSoon($)
+      if (await read($, openAtom)) report($, repollIfAttached($))
     } finally {
       await setModelLockOf($, lockId, null)
     }
@@ -1142,7 +1141,10 @@ async function applyBriefs($: EngineInterface, summaries: Map<string, SessionSum
       summaries.set(id, { text: brief.text })
       continue
     }
-    if (!open || started >= BRIEFS_PER_POLL || briefsInFlight.has(id) || now < (briefRetryAt.get(id) ?? 0)) continue
+    if (briefsInFlight.has(id) || now < (briefRetryAt.get(id) ?? 0)) continue
+    // The closed pane is all that keeps this line unasked: its next opening polls at once (startIfOpen).
+    if (!open) skippedForClosedPane = true
+    if (!open || started >= BRIEFS_PER_POLL) continue
     started += 1
     startBrief($, id, summaryMemory.get(id)?.longPrompt ?? '', now)
   }
@@ -1187,6 +1189,7 @@ export function resetStepMemory(): void {
   stepMemory.clear()
   stepsFailureLogged = false
   explainsInFlight.clear()
+  landedExplains.clear()
   explainPausedUntil = 0
   explainFailureLogged = false
 }
@@ -1284,6 +1287,9 @@ const EXPLAIN_CONTEXT_MIN = 40
 // no stored explanation is pushed out and asked again.
 const EXPLAIN_NEWEST = 7
 const explainsInFlight = new Set<string>()
+// The explanations landed in this window, by the timeline event that draws them (its text as drawn): a poll that read the store
+// before one landed does not write over it.
+const landedExplains = new Map<string, string>()
 // After a failure no step is asked before this time: a model that fails one step is likely down for all of them.
 let explainPausedUntil = 0
 let explainFailureLogged = false
@@ -1311,9 +1317,31 @@ function logExplainFailureOnce($: EngineInterface, reason: string): void {
   logLine($, `step explanation failed (${reason})`)
 }
 
-// Asks the model for one step's explanation, without waiting: it is stored and drawn on the next poll (a poll of its own per explanation
-// would spend the gh budget). A failure leaves the title alone and pauses every explanation for SUMMARY_RETRY_MS.
-function startExplain($: EngineInterface, key: string, event: StepEvent, now: number): void {
+// The session tree with the landed explanations as the details of their step events.
+function explainedNodes(nodes: readonly SessionNode[]): SessionNode[] {
+  return nodes.map(node => ({
+    ...node,
+    timeline: node.timeline.map(event => {
+      const detail = event.kind === 'step' ? landedExplains.get(explainKeyOf(node.id, event)) : undefined
+      return detail === undefined ? event : { ...event, detail }
+    }),
+    children: explainedNodes(node.children),
+  }))
+}
+
+const explainedSnapshot = (snapshot: Snapshot): Snapshot => ({ ...snapshot, sessions: explainedNodes(snapshot.sessions) })
+
+// Puts a landed explanation in the snapshot drawn now and redraws, with no poll.
+async function drawExplain($: EngineInterface, sessionId: string, event: StepEvent, text: string): Promise<void> {
+  landedExplains.set(explainKeyOf(sessionId, { at: event.at, text: plain(event.text, TEXT_MAX) }), text)
+  await update($, snapshotAtom, current => (current === null ? null : explainedSnapshot(current)))
+  $.ui.invalidate('ui.render')
+}
+
+// Asks the model for one step's explanation, without waiting: it is stored and drawn at once (drawExplain), since a poll of its own
+// per explanation would spend the gh budget. A failure leaves the title alone and pauses every explanation for SUMMARY_RETRY_MS.
+function startExplain($: EngineInterface, sessionId: string, event: StepEvent, now: number): void {
+  const key = explainKeyOf(sessionId, event)
   explainsInFlight.add(key)
   const lockId = `explain:${key}`
   const ask = async (): Promise<void> => {
@@ -1321,7 +1349,8 @@ function startExplain($: EngineInterface, key: string, event: StepEvent, now: nu
     await setModelLockOf($, lockId, await $.clock.now())
     try {
       // Read again just before the call: another window may have stored this step's explanation since the poll read the store.
-      if ((await storedExplainsOf($))[key] !== undefined) return
+      const stored = (await storedExplainsOf($))[key]
+      if (stored !== undefined) return await drawExplain($, sessionId, event, stored.text)
       const reply = await $.model.complete(explainRequestOf(event.text, event.context, await read($, langAtom)))
       const text = reply.isAnswered ? briefOfReply(reply.text) : null
       if (text === null) {
@@ -1338,6 +1367,7 @@ function startExplain($: EngineInterface, key: string, event: StepEvent, now: nu
       })
       explainWrites = write.catch(() => undefined)
       await write
+      await drawExplain($, sessionId, event, text)
     } finally {
       await setModelLockOf($, lockId, null)
     }
@@ -1358,8 +1388,8 @@ async function explainSteps($: EngineInterface, steps: Map<string, SessionSteps>
   if (steps.size === 0) return steps
   const stored = await storedExplainsOf($)
   const now = await $.clock.now()
-  const calls =
-    now >= explainPausedUntil && (await read($, openAtom)) && (await $.store.get(SUMMARY_SETTING_KEY).catch(() => undefined)) !== false
+  const open = await read($, openAtom)
+  const calls = now >= explainPausedUntil && (await $.store.get(SUMMARY_SETTING_KEY).catch(() => undefined)) !== false
   let started = 0
   const explained = new Map<string, SessionSteps>()
   for (const [id, sessionSteps] of steps) {
@@ -1373,8 +1403,13 @@ async function explainSteps($: EngineInterface, steps: Map<string, SessionSteps>
       if (!calls || started >= EXPLAINS_PER_POLL) break
       if (stored[key] !== undefined || event.text === sessionSteps.current || event.context.length < EXPLAIN_CONTEXT_MIN) continue
       if (explainsInFlight.has(key)) continue
+      // The closed pane is all that keeps this step unasked: its next opening polls at once (startIfOpen).
+      if (!open) {
+        skippedForClosedPane = true
+        break
+      }
       started += 1
-      startExplain($, key, event, now)
+      startExplain($, id, event, now)
     }
   }
   return explained
@@ -2398,7 +2433,7 @@ async function refresh($: EngineInterface, seq: number, epoch: number): Promise<
   if (!isNewest(seq) || epoch !== sessionEpoch) return
   if (snapshot === null) return markLoadFailed($)
   writtenSeq = seq
-  await update($, snapshotAtom, () => snapshot)
+  await update($, snapshotAtom, () => explainedSnapshot(snapshot))
   $.ui.invalidate('ui.render')
 }
 
@@ -2406,6 +2441,7 @@ async function refresh($: EngineInterface, seq: number, epoch: number): Promise<
 // on, and its result still writes unless a newer poll has written (R2-04). The deadline timer is cancelled once the poll settles.
 async function refreshWithin($: EngineInterface, seq: number, epoch: number): Promise<void> {
   attemptedAt = await $.clock.now()
+  skippedForClosedPane = false
   return new Promise<void>((resolve, reject) => {
     let abandoned = false
     const deadline = $.clock.after(POLL_DEADLINE_MS, () => {
@@ -2510,37 +2546,20 @@ function repollSoon($: EngineInterface): void {
   else startPoll($)
 }
 
-// A poll interval from its environment value (a test override), or the fallback when unset, not an integer, or below MIN_POLL_MS.
-function intervalOf(raw: string | undefined, fallback: number): number {
-  const value = Number(raw)
-  return raw !== undefined && Number.isInteger(value) && value >= MIN_POLL_MS ? value : fallback
+// Whether a surface is attached to the session now: the terminal REPL lists itself, a background session lists none.
+async function attachedNow($: EngineInterface): Promise<boolean> {
+  return (await $.session.surfaces()).length > 0
 }
 
-// The window's one timer: the pane's cadence while the pane is open, the band's slow cadence while it is closed
-// (repo-work-pane-design-spec.md 2.5). The open flag is read last, after the awaits, so a close or open during an await
-// is never missed (B1); the cadence is set in the same synchronous step, so no second timer can start beside it.
-async function scheduleTimer($: EngineInterface): Promise<void> {
-  const openMs = intervalOf(await $.env.get('KEEPAWAY_POLL_MS'), POLL_MS)
-  const closedMs = intervalOf(await $.env.get('KEEPAWAY_BAND_POLL_MS'), BAND_POLL_MS)
-  const everyMs = (await read($, openAtom)) ? openMs : closedMs
-  if (poller !== undefined && pollerMs === everyMs) return
-  stopTimer()
-  pollerMs = everyMs
-  poller = $.clock.every(everyMs, () => startPoll($))
+// A one-shot poll the session asks for (a new session, an override set or cleared, a brief written): queued while a poll is in
+// flight, and it starts nothing while no surface is attached (state2-3, st-5).
+async function repollIfAttached($: EngineInterface): Promise<void> {
+  if (await attachedNow($)) repollSoon($)
 }
 
-function stopTimer(): void {
-  poller?.cancel()
-  poller = undefined
-}
-
-// Starts the window's timer at its cadence, and polls at once when no poll started within that cadence (the last attempt, or the
-// snapshot's time when that is later). A poll that fails keeps its snapshot's old time, so this cadence check stops the re-polls (R2-03).
-async function resumePolling($: EngineInterface): Promise<void> {
-  await scheduleTimer($)
-  const snapshot = await read($, snapshotAtom)
-  const lastPoll = Math.max(attemptedAt, snapshot?.fetchedAt ?? Number.NEGATIVE_INFINITY)
-  if ((await $.clock.now()) - lastPoll >= pollerMs) startPoll($)
+function stopBandTick(): void {
+  bandTick?.cancel()
+  bandTick = undefined
 }
 
 // The band's tick: started once per module instance, so a reloaded instance starts its own (its timers die with the old one).
@@ -2563,17 +2582,23 @@ async function tickBand($: EngineInterface): Promise<void> {
   }
 }
 
-// The window's timers, started by whichever hook runs first in this module instance: session.start, or a band draw that finds
-// them missing (a reloaded instance whose session.start did not run). Idempotent: a timer that runs is never started twice.
-async function ensureTimers($: EngineInterface): Promise<void> {
-  startBandTick($)
-  if (poller === undefined) await resumePolling($)
+// A refresh a use asks for (a client attaches, the pane opens, a session starts with a surface): one poll, when no poll is in flight,
+// the last one began at least USAGE_REFRESH_MS ago, and the abandoned-poll cap allows another. Its callers do not await it.
+async function refreshForUse($: EngineInterface): Promise<void> {
+  if (polling || abandonedPolls >= MAX_ABANDONED_POLLS) return
+  if ((await $.clock.now()) - attemptedAt < USAGE_REFRESH_MS) return
+  startPoll($)
 }
 
-// The open pane's work: the pane's cadence and its poll (repo-work-pane-design-spec.md 2.5).
+// The open pane's refresh: once per opening, marked before the read so that two calls at once cannot both ask. After a poll that left
+// a model call out only because the pane was closed it ignores the throttle, queued behind a poll in flight, so that line loads; else
+// it goes through refreshForUse. A pane the engine places on a later render asks at that render.
 async function startIfOpen($: EngineInterface): Promise<void> {
-  if (!(await read($, openAtom))) return
-  await resumePolling($)
+  if (paneRefreshed) return
+  paneRefreshed = true
+  if (!(await read($, openAtom))) paneRefreshed = false
+  else if (skippedForClosedPane) repollSoon($)
+  else await refreshForUse($)
 }
 
 // Opens the pane. The open intent is recorded first, so a pane the engine does not place (a narrow terminal) starts once a
@@ -2627,9 +2652,9 @@ async function setIssue($: EngineInterface, value: string): Promise<void> {
     await $.store.set(key, { issue, ts: await $.clock.now() })
     $.ui.toast(t(lang, 'toast.issueSet', { number: issue }))
   }
-  // A poll in flight may have read the old override: the new one is polled once it settles (st-5). The band's slow cadence is not
-  // waited for, so the window's issue shows at once with the pane closed too.
-  repollSoon($)
+  // A poll in flight may have read the old override: the new one is polled once it settles (st-5). The pane may be closed: the
+  // window's issue shows at once while a surface is attached.
+  report($, repollIfAttached($))
 }
 
 // /keepaway lang en|pt-BR|auto: stores the choice (auto removes it) and switches the language at once.
@@ -2644,13 +2669,13 @@ async function setLanguage($: EngineInterface, value: string): Promise<void> {
 }
 
 // /keepaway summary on|off: stores the setting and answers in the session's language. An open pane polls at once, so the lines are
-// drawn or hidden without waiting for the next minute.
+// drawn or hidden without waiting for a later use.
 async function setSummary($: EngineInterface, value: string): Promise<void> {
   const choice = SUMMARY_CHOICES.get(value.toLowerCase())
   if (choice === undefined) return toastUsage($)
   await $.store.set(SUMMARY_SETTING_KEY, choice)
   $.ui.toast(t(await read($, langAtom), choice ? 'toast.summaryOn' : 'toast.summaryOff'))
-  if (await read($, openAtom)) repollSoon($)
+  if (await read($, openAtom)) report($, repollIfAttached($))
 }
 
 // The repo the band names: GitHub when the snapshot has a remote, none when it has none, unknown before the first poll.
@@ -2784,7 +2809,7 @@ async function changePendingAsks($: EngineInterface, epoch: number, change: (ask
 }
 
 export const register: Register = on => {
-  // A new session drops the old timer and registers the command in the session's language.
+  // A new session registers the command in the session's language, and starts or stops the band tick by whether a surface is attached.
   on('session.start', async ($, e, next) => {
     sessionEpoch += 1
     // A store that refuses the language setting falls back to the detected language, so the resets below still run.
@@ -2794,11 +2819,9 @@ export const register: Register = on => {
     })
     await update($, langAtom, () => lang)
     await registerCommand($, lang)
-    stopTimer()
-    startBandTick($)
     // The turn, the window's issue, the waiting flag, the agent run and the session list belong to the previous session: they are
-    // dropped here, and a poll still in flight from it writes nothing (its epoch is old). The new session polls at once, since the
-    // last poll's time may be within the cadence.
+    // dropped here, and a poll still in flight from it writes nothing (its epoch is old). The new session polls at once (when a surface is attached),
+    // since the last poll's time may be within USAGE_REFRESH_MS.
     await update($, turnAtom, () => IDLE_TURN)
     await update($, pendingAsksAtom, () => [])
     await update($, agentRunAtom, () => ({ count: 0, since: null }))
@@ -2808,9 +2831,10 @@ export const register: Register = on => {
     // The repo of the previous session is not carried over: a failed repo read in this session draws no old repo (st-6).
     lastRepoContext = null
     await refreshUtcOffset($)
-    await scheduleTimer($)
     // A poll still in flight reads the previous session: the new session's poll starts when that one settles (state2-3, st-8).
-    repollSoon($)
+    report($, repollIfAttached($))
+    if (await attachedNow($)) startBandTick($)
+    else stopBandTick()
     return next(e)
   })
 
@@ -2819,8 +2843,7 @@ export const register: Register = on => {
     return {}
   })
 
-  // The pane draws from the snapshot atom only. A render writes no state: the open pane's work (its timer after a reload,
-  // a poll when stale) runs after the draw, through the clock.
+  // The pane draws from the snapshot atom only. A render writes no state: the open pane's refresh runs after the draw, through the clock.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     if (await read($, openAtom)) $.clock.after(0, () => report($, startIfOpen($)))
     const snapshot = await read($, snapshotAtom)
@@ -2843,11 +2866,11 @@ export const register: Register = on => {
   })
 
   // The band row above the prompt, on the desktop and the terminal, drawn from its atoms alone. A render starts no work: the band's
-  // repo text comes from the poll on the window's timer (POLL_MS open, BAND_POLL_MS closed), its turn from the band tick, its waiting flag from the tool.check hook
-  // (SPEC section 18).
+  // repo text comes from a use of the session (refreshForUse),
+  // its turn from the band tick, its waiting flag from the tool.check hook (SPEC section 18).
   on('ui.render', { component: 'AbovePrompt' }, async ($, e) => {
-    // A draw that finds the timers missing (a reloaded instance) starts them through the clock, as the pane's draw does.
-    if (poller === undefined || bandTick === undefined) $.clock.after(0, () => report($, ensureTimers($)))
+    // A draw that finds the band tick missing (a reloaded instance) starts the tick through the clock, as the pane's draw does.
+    if (bandTick === undefined) $.clock.after(0, () => startBandTick($))
     const snapshot = await read($, snapshotAtom)
     const run = await read($, agentRunAtom)
     return renderBand(
@@ -2857,6 +2880,7 @@ export const register: Register = on => {
         surface: e.surface,
         open: await read($, openAtom),
         repo: bandRepoOf(snapshot),
+        fetchedAt: snapshot?.fetchedAt ?? null,
         issue: bandIssueOf(snapshot),
         waiting: (await read($, pendingAsksAtom)).length > 0,
         error: bandErrorOf(snapshot),
@@ -2884,6 +2908,18 @@ export const register: Register = on => {
     if (e.agentId === undefined) await changePendingAsks($, sessionEpoch, () => [])
     report($, refreshAgents($))
     return next(e)
+  })
+  // A client joining starts the band's tick and asks for one refresh of the repo data (refreshForUse, throttled, never awaited).
+  on('session.attach', ($, e, next) => {
+    startBandTick($)
+    report($, refreshForUse($))
+    return next(e)
+  })
+  // The last surface leaving stops the band's tick: a detached session runs no tick.
+  on('session.detach', async ($, e, next) => {
+    const detached = await next(e)
+    if (!(await attachedNow($))) stopBandTick()
+    return detached
   })
   on('turn.abort', async ($, e, next) => {
     if (e.agentId === undefined) await finishTurn($)
@@ -2917,11 +2953,11 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Closing the pane moves the timer to the band's slow cadence: the window's repo data stays fresh while the pane is closed.
+  // Closing the pane clears its refresh flag: the next opening refreshes once.
   // The band's label follows the open flag.
   on('ui.close', { id: PANE }, async ($, e, next) => {
     await update($, openAtom, () => false).catch((error: unknown) => logLine($, `close failed (${failureNameOf(error)})`))
-    await scheduleTimer($)
+    paneRefreshed = false
     $.ui.invalidate('ui.render')
     return next(e)
   })
