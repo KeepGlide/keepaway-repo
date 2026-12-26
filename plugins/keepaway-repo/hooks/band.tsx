@@ -43,6 +43,8 @@ export type BandView = {
   waiting?: boolean
   // The snapshot holds errors: the band flags the repo data as incomplete.
   error?: boolean
+  // The time the repo snapshot was fetched, in ms (absent or null: none yet). Shown as an age when older than DATA_AGE_SHOWN_MS.
+  fetchedAt?: number | null
   // The clock of this draw, in ms: the elapsed and idle times are measured against it.
   now: number
 }
@@ -158,6 +160,16 @@ export function bandErrorWords(view: BandView): BandWord[] {
   return view.error === true ? [word(t(view.lang, 'band.error'), 'error')] : []
 }
 
+// The repo data's age as one word, once the data is older than DATA_AGE_SHOWN_MS. An idle band that already shows the time since
+// its last turn shows no second age.
+const DATA_AGE_SHOWN_MS = 2 * MINUTE_MS
+export function bandUpdatedWords(view: BandView): BandWord[] {
+  if (typeof view.fetchedAt !== 'number') return []
+  if (!runningOf(view) && view.turn.endedAt !== null) return []
+  const age = view.now - view.fetchedAt
+  return age > DATA_AGE_SHOWN_MS ? [word(t(view.lang, 'band.updated', { age: agoText(view.lang, age) }))] : []
+}
+
 // The milestone of this window's issue, with its progress when the snapshot has it: "W16-hotfix 10/16". The issue's details are
 // known here, so a null title means the issue has no milestone: "no milestone" (ux-1).
 function milestoneWordOf(lang: Lang, issue: BandIssue): BandWord {
@@ -228,7 +240,7 @@ export function renderBand(ui: Ui, view: BandView, onOpen: () => void, held: Hel
       <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
         {renderKeepAwayMark(ui, desktop)}
         <Box flexDirection="row" flexWrap="wrap" alignItems="center">
-          {wordNodes(ui, desktop, view.lang, bandStatusWords(view), 'status')}
+          {wordNodes(ui, desktop, view.lang, [...bandStatusWords(view), ...bandUpdatedWords(view)], 'status')}
         </Box>
         {context !== null && (
           <Box flexDirection="row" flexWrap="wrap" alignItems="center">

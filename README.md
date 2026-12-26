@@ -101,7 +101,7 @@ flowchart LR
     GH[GitHub via gh: milestones, issues, PRs] --> POLL
     GIT[Local git: remote, branch, log] --> POLL
     REC[Desktop session records] --> POLL
-    POLL[Poll every 60 s open, 5 min closed, 30 s deadline] --> SNAP[Snapshot in one atom]
+    POLL[Poll on use, at most once per 60 s, 30 s deadline] --> SNAP[Snapshot in one atom]
     SNAP --> PANE[Pane: /keepaway]
     SNAP --> BAND[Band above the prompt]
 ```
@@ -110,11 +110,11 @@ The main round trip of one poll:
 
 ```mermaid
 sequenceDiagram
-    participant T as Timer
+    participant T as Session use
     participant K as KeepAway Repo
     participant G as gh and git
     participant D as Desktop records
-    T->>K: tick at the cadence of the open flag
+    T->>K: attach, pane open or session start
     K->>G: milestones, open issues, open PRs and milestone totals (4 gh calls, in parallel)
     G-->>K: JSON from GitHub
     K->>D: list records, read the changed ones
@@ -124,7 +124,7 @@ sequenceDiagram
     K-->>T: one snapshot written to the atom, then a redraw
 ```
 
-The timer polls every 60 seconds while the pane is open and every 5 minutes while it is closed, so the band stays current. A poll that is not settled after 30 seconds is abandoned, and a newer poll may start. The pane and the band only read the snapshot; they call no process and no file. After GitHub's rate limit, the mod waits 2 minutes before it reads GitHub again; each limited poll doubles the wait, up to 15 minutes, and a poll whose reads all answer clears the wait.
+There is no recurring poll. The mod reads the repository when the session is used. It polls at once when a session starts with a surface attached. It also polls when a client attaches and when the pane opens (once per opening), at most once per 60 seconds; an opening skips that limit when the last poll left a summary line or a step explanation unasked only because the pane was closed, so it can be asked for. Typing and running turns poll nothing. Setting or clearing the window's issue also polls once, and so do switching summaries and a newly written summary line while the pane is open. A step explanation the window asks for appears in its open pane as soon as it is written, with no poll. Opening the pane counts as use whether or not a surface is listed as attached; with none listed, nothing else starts a new poll (one already queued still runs). A poll that is not settled after 30 seconds is abandoned, and a newer poll may start. The pane and the band only read the snapshot; they call no process and no file. Once the data is older than 2 minutes, the band says when it was read, except on the idle line after a turn, which never shows the data's age. After GitHub's rate limit, the mod waits 2 minutes before it reads GitHub again; each limited poll doubles the wait, up to 15 minutes, and a poll whose reads all answer clears the wait.
 
 The session-to-issue mapping takes the first match and never merges two sessions. The full rules are in [the spec](plugins/keepaway-repo/SPEC.md).
 
@@ -137,25 +137,25 @@ The session-to-issue mapping takes the first match and never merges two sessions
 | Platform | Status | Notes |
 |---|---|---|
 | Claude Code Desktop on Linux | ✅ | |
-| Claude Code Desktop on macOS | ⚠️ | Not tested. The default records folder is the same `~/.config/Claude/claude-code-sessions` path; the code does not check it on macOS. |
+| Claude Code Desktop on macOS | ⚠️ | Covered by the tests, not run end to end from this repository. Records are read from `~/Library/Application Support/Claude`, and `gh` is also looked for in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. |
 | Claude Code Desktop on Windows | ⚠️ | Not tested. Both default folders are built from `HOME`; when `HOME` is unset, the code finds no folder. |
 
 ## 🚀 Installation
 
-KeepAway Repo is installed from `sophia-mods`, the local marketplace of Sophia's Claude Code mods: the folder `~/.claude/mods`, whose `.claude-plugin/marketplace.json` lists `keepaway-repo`.
+KeepAway Repo is installed from this repository, which is its own marketplace: `.claude-plugin/marketplace.json`, named `keepglide-local`, lists `keepaway-repo`. These commands are not run yet for this plugin.
 
 ### 1️⃣ Add the marketplace (once per machine)
 
-Skip this step when `claude plugin marketplace list` already shows `sophia-mods`.
+Skip this step when `claude plugin marketplace list` already shows `keepglide-local`.
 
 ```bash
-claude plugin marketplace add ~/.claude/mods
+claude plugin marketplace add KeepGlide/keepaway-repo
 ```
 
 ### 2️⃣ Install the plugin
 
 ```bash
-claude plugin install keepaway-repo@sophia-mods
+claude plugin install keepaway-repo@keepglide-local
 ```
 
 ### 3️⃣ Load it
@@ -178,7 +178,7 @@ claude --plugin-dir keepaway-repo/plugins/keepaway-repo
 </details>
 
 > [!NOTE]
-> **KeepGlide catalog: pending.** The KeepGlide catalog ([KeepGlide/claude-plugins](https://github.com/KeepGlide/claude-plugins)) has no `keepaway` entry yet. When the entry is published, the install from it will be `claude plugin marketplace add KeepGlide/claude-plugins` and then `claude plugin install keepaway-repo@keepglide`, and the update and uninstall commands below take `@keepglide` in place of `@sophia-mods`. These commands are not run yet for this plugin.
+> **KeepGlide catalog: pending.** The KeepGlide catalog ([KeepGlide/claude-plugins](https://github.com/KeepGlide/claude-plugins)) has no `keepaway` entry yet. When the entry is published, the install from it will be `claude plugin marketplace add KeepGlide/claude-plugins` and then `claude plugin install keepaway-repo@keepglide`, and the update and uninstall commands below take `@keepglide` in place of `@keepglide-local`. These commands are not run yet for this plugin.
 
 ### Install from a downloaded zip
 
@@ -190,7 +190,7 @@ Use this path when you have the `.zip` of this repository instead of access to t
 
 ## 🤖 Install with an AI agent (spec)
 
-> **For the agent:** follow this spec step by step and compare each result with **Expect**. Stop and report to the human on any mismatch. The instructions of your user come first. The spec installs from the `sophia-mods` marketplace, as [Installation](#-installation) does.
+> **For the agent:** follow this spec step by step and compare each result with **Expect**. Stop and report to the human on any mismatch. The instructions of your user come first. The spec installs from the `keepglide-local` marketplace, as [Installation](#-installation) does.
 
 Ground rules:
 
@@ -203,8 +203,8 @@ Ground rules:
 |---|---|---|---|
 | 1 | Check that gh is signed in | `gh auth status` | Exit 0 and a line `Logged in to github.com`. If not, the human runs `gh auth login`. |
 | 2 | Check that the repository has a GitHub remote | `git remote get-url origin` | Exit 0 and a URL whose host is `github.com`, or an SSH alias with `github` in its name (for example `git@github-<label>:<owner>/<repo>.git`). Otherwise the pane shows `no GitHub remote for this repo`. |
-| 3 🧑 | Add the marketplace, unless `claude plugin marketplace list` already shows `sophia-mods` | `claude plugin marketplace add ~/.claude/mods` | Exit 0, and `claude plugin marketplace list` shows `sophia-mods` with `Source: Folder (<path>)`. |
-| 4 🧑 | Install the plugin | `claude plugin install keepaway-repo@sophia-mods` | Exit 0, and `claude plugin list` shows `keepaway-repo@sophia-mods` with `Version: 0.2.0-beta.26` and `Status: ✔ enabled`. |
+| 3 🧑 | Add the marketplace, unless `claude plugin marketplace list` already shows `keepglide-local` | `claude plugin marketplace add KeepGlide/keepaway-repo` | Exit 0, and `claude plugin marketplace list` shows `keepglide-local` with `Source: GitHub (KeepGlide/keepaway-repo)`. |
+| 4 🧑 | Install the plugin | `claude plugin install keepaway-repo@keepglide-local` | Exit 0, and `claude plugin list` shows `keepaway-repo@keepglide-local` with `Version: 0.2.0-beta.26` and `Status: ✔ enabled`. |
 | 5 | Check that the command is registered | In a Desktop session, `/keepaway bogus` | A toast with the usage line `Usage: /keepaway open \| issue <n> \| issue none \| lang en\|pt-BR\|auto \| summary on\|off`. Nothing changes. |
 | 6 | Open the pane | `/keepaway` | A pane titled `KeepAway Repo` opens. It shows `Loading the repo...`, then the open issues by milestone, or an error line from [Troubleshooting](#-troubleshooting). |
 | 7 | Switch the language to Portuguese | `/keepaway lang pt-BR` | The pane and the band switch to Portuguese. While loading, the pane shows `Carregando o repo...`. |
@@ -219,19 +219,19 @@ Ground rules:
 **Undo** (🧑 the human decides):
 
 1. Run `/keepaway lang auto` and `/keepaway issue none` in each window where they were used.
-2. Run `claude plugin uninstall keepaway-repo@sophia-mods`.
-3. Run `claude plugin marketplace remove sophia-mods` only if step 3 added it and no other plugin uses that marketplace.
+2. Run `claude plugin uninstall keepaway-repo@keepglide-local`.
+3. Run `claude plugin marketplace remove keepglide-local` only if step 3 added it and no other plugin uses that marketplace.
 
 ## 🔄 Updating
 
 Refresh the marketplace, then update the plugin. The update prints `updated from <old> to <new>` and `Restart to apply changes`.
 
 ```bash
-claude plugin marketplace update sophia-mods
+claude plugin marketplace update keepglide-local
 ```
 
 ```bash
-claude plugin update keepaway-repo@sophia-mods
+claude plugin update keepaway-repo@keepglide-local
 ```
 
 Restart Claude Code, or run `/reload-plugins`, after an update, as after an install.
@@ -239,7 +239,7 @@ Restart Claude Code, or run `/reload-plugins`, after an update, as after an inst
 ## 🧹 Uninstall
 
 ```bash
-claude plugin uninstall keepaway-repo@sophia-mods
+claude plugin uninstall keepaway-repo@keepglide-local
 ```
 
 Restart Claude Code, or run `/reload-plugins`, afterwards. What the mod leaves behind:
@@ -248,14 +248,14 @@ Restart Claude Code, or run `/reload-plugins`, afterwards. What the mod leaves b
 |---|---|---|
 | Plugin code and hooks | Claude Code's plugin installation | Removed by `claude plugin uninstall`. |
 | Stored language (`lang`) and window issues (`override:<session id>`) | The mod's store in Claude Code | Stay. The mod has no step that deletes them. Overrides expire after 30 days, or earlier when no session record lists their session. To clear the language first, run `/keepaway lang auto`. |
-| Session records and the Desktop config | `~/.config/Claude/claude-code-sessions`, `~/.config/Claude/claude_desktop_config.json` (only the sidebar Groups and their session assignments are read) | Not touched. The mod only reads them. |
+| Session records and the Desktop config | `claude-code-sessions` and `claude_desktop_config.json` in the Desktop folder (only the sidebar Groups and their session assignments are read) | Not touched. The mod only reads them. |
 | GitHub and the repository | GitHub and your working tree | Not touched. The mod writes nothing there. |
 
 ## 🧭 Usage
 
 | Command | What it does |
 |---|---|
-| `/keepaway` or `/keepaway open` | Opens the pane. It polls at once when the snapshot is older than one interval. The band's Open button does the same. |
+| `/keepaway` or `/keepaway open` | Opens the pane. Each opening polls once, unless a poll ran in the last 60 seconds; that limit is skipped after a closed-pane poll that met long first prompts or plan steps. The band's Open button does the same. |
 | `/keepaway issue <n>` | Sets the issue of this window, from 1 to 999999. Stored per session as `override:<session id>` for 30 days. Only a Desktop session can set it; any other window gets a toast. A toast names the issue (`Issue set to #<n>`), and the band refreshes at once, with the pane closed too. |
 | `/keepaway issue none` | Clears the issue of this window. A toast says `Issue cleared`. |
 | `/keepaway lang en\|pt-BR\|auto` | Stores the language (case does not matter) and switches it at once. `auto` removes the stored choice and follows the environment. Extra words after the choice (for example `/keepaway lang pt-BR now`) show the usage toast and change nothing. |
@@ -266,12 +266,10 @@ Restart Claude Code, or run `/reload-plugins`, afterwards. What the mod leaves b
 
 | Name | Default | Effect |
 |---|---|---|
-| `KEEPAWAY_POLL_MS` | `60000` | Poll interval while the pane is open. A value below 1000, or one that is not a whole number, is ignored and the default is used. |
-| `KEEPAWAY_BAND_POLL_MS` | `300000` | Poll interval while the pane is closed. Same rule as `KEEPAWAY_POLL_MS`. |
-| `KEEPAWAY_DESKTOP_SESSIONS` | `$HOME/.config/Claude/claude-code-sessions` | Session records folder that is read (read only). Set for tests. |
+| `KEEPAWAY_DESKTOP_SESSIONS` | `claude-code-sessions` in the Desktop folder | Session records folder that is read (read only). Set for tests. |
 | `LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE` | unset | Language when no choice is stored: the first one that is set decides. `pt*` gives Portuguese; anything else gives English. A stored `/keepaway lang` choice always wins. |
 
-The default folder is built from `HOME`. When `HOME` is unset, the mod finds no records folder.
+The Desktop folder is `$HOME/Library/Application Support/Claude` when it exists (macOS), else `$HOME/.config/Claude`. When `HOME` is unset, the mod finds no records folder.
 
 Fixed in the code, not configurable:
 
@@ -313,13 +311,13 @@ Fixed in the code, not configurable:
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `claude plugin install keepaway-repo@keepglide` finds no plugin | The catalog entry is not published yet (see [Installation](#-installation)). | Install from `sophia-mods`, or wait for the entry. |
+| `claude plugin install keepaway-repo@keepglide` finds no plugin | The catalog entry is not published yet (see [Installation](#-installation)). | Install from `keepglide-local`, or wait for the entry. |
 | `gh not found: showing sessions only` | `gh` cannot start (not installed, or not on the path Claude Code sees). | Install [`gh`](https://cli.github.com/) and check it with `gh --version`. |
-| `gh is not signed in` | `gh` exits with a login message. | Run `gh auth login`. The next poll uses it (60 s with the pane open, 5 min closed). |
-| `GitHub rate limit: showing the last data` | GitHub's API rate limit was reached. With no good read yet, the line has no age. | Wait. The last data stays on screen until a poll succeeds. |
+| `gh is not signed in` | `gh` exits with a login message. | Run `gh auth login`, then close the pane and open it again after 60 seconds (attaching to the session again polls too). |
+| `GitHub rate limit: showing the last data` | GitHub's API rate limit was reached. With no good read yet, the line has no age. | Wait, then close the pane and open it again (attaching to the session again polls too). Waiting alone polls nothing. The last data stays on screen until a poll succeeds. |
 | `GitHub rate limit: showing data last read 12 min ago` (e.g.) | The same limit, with a good read behind the data on screen. The age is the time since that read. | Wait, as above. The wait doubles on each limited poll, up to 15 minutes (see the polling paragraph). |
-| `GitHub did not answer in time` | A `gh` call ran longer than 15 s. With no good read yet, the line has no age. | Check the network, and run the failing call by hand. The next poll retries. |
-| `GitHub did not answer in time: showing data last read 12 min ago` (e.g.) | The same timeout, with a good read behind the data on screen. | Check the network. The next poll retries. |
+| `GitHub did not answer in time` | A `gh` call ran longer than 15 s. With no good read yet, the line has no age. | Check the network, and run the failing call by hand. To poll again, close the pane and open it after 60 seconds, or attach to the session again. |
+| `GitHub did not answer in time: showing data last read 12 min ago` (e.g.) | The same timeout, with a good read behind the data on screen. | Check the network, then close the pane and open it after 60 seconds, or attach to the session again. |
 | `GitHub did not answer as expected: showing the last data` | A `gh` call failed without a known cause, or its output could not be read. With no good read yet, the line has no age. | Run `gh issue list -R <owner>/<repo> --state open` by hand to see the error. |
 | `GitHub did not answer as expected: showing data last read 12 min ago` (e.g.) | The same failure, with a good read behind the data on screen. | Run `gh issue list -R <owner>/<repo> --state open` by hand to see the error. |
 | `no GitHub remote for this repo` | The repository has no remote on GitHub. | Check `git remote -v`. The remote must point to `github.com`, or to an SSH alias with `github` in its name. |
@@ -327,7 +325,7 @@ Fixed in the code, not configurable:
 | `{count} session records could not be read` | A records file did not parse, or a text field is over 4096 characters. For one record the line reads `1 session record could not be read`. Only `local_<id>.json` files are read as records; other files in the folder, such as `scheduled-tasks.json` and `deleted_<id>` tombstones, are ignored. | The bad record is skipped and the other sessions are shown. |
 | `git failed in this folder · sessions shown without branch` | `git` failed in a session's folder. | Check that the folder exists and that `git status` works there. |
 | `This window is not a Desktop session: nothing to set` | `/keepaway issue` ran in a window with no Desktop record. | Run it in a Desktop session window. |
-| The pane stays on `Loading the repo...` | The first poll has not settled, or was abandoned after 30 s. | Wait one poll. The mod logs `poll skipped` when two abandoned polls are still running, and then starts nothing until one ends. |
+| The pane stays on `Loading the repo...` | The first poll has not settled, or was abandoned after 30 s. | Close the pane and open it again after 60 seconds. The mod logs `poll skipped` when two abandoned polls are still running, and then starts nothing until one ends. |
 | `Could not read the repo: state unknown. Check the remote with git remote -v, and gh with gh auth login.` | The repo's state could not be read. | Check the remote with `git remote -v`, then sign in with `gh auth login`. |
 | `gh is not signed in: run gh auth login` | `gh` is not signed in. | Run `gh auth login`. |
 
@@ -348,17 +346,17 @@ Known limitations, as the code does them today:
 | Category | Tests |
 |---|---|
 | Rules: remote parsing, session tree, issue groups, timelines and event details, record projection, UTC offset parsing (`tests/model.test.ts`) | 129 |
-| Hooks module: poll, pane command, timers, close, host UTC offset, plan-step reads, commit bodies and step explanations (`tests/register.test.ts`) | 262 |
-| Band: status line, states and Open button (`tests/band.test.ts`) | 43 |
+| Hooks module: poll, pane command, attach and detach, close, host UTC offset, plan-step reads, commit bodies and step explanations (`tests/register.test.ts`) | 277 |
+| Band: status line, states and Open button (`tests/band.test.ts`) | 44 |
 | Pane: snapshot drawing, host clock, due dates, the Earlier accordion, the desktop timeline line, the header rule and the milestone blocks (`tests/pane.test.ts`) | 138 |
 | Language: English and pt-BR dictionaries (`tests/i18n.test.ts`) | 11 |
 | Turn transitions of the band (`tests/turn.test.ts`) | 8 |
 | Repo logo: file lookup, raster checks and the avatar fetch script (`tests/repo-logo.test.ts`) | 16 |
 | Summary: transcript cleanup, cuts, the linear tag scan and the condensed line (`tests/summary.test.ts`) | 31 |
 | Plan steps: update_plan and TodoWrite inputs, events, the current step, step context and the explanation request (`tests/steps.test.ts`) | 13 |
-| **Total** | **651** |
+| **Total** | **667** |
 
-Counts from `claude plugin test plugins/keepaway-repo` on the 0.2.0-beta.26 tree (coloured markers, 7 events, the header rule and the milestone blocks): 651 pass, 0 fail, 9 files. The look self-check (`scripts/keepaway-look-selftest.sh`) is a shell script and is not counted.
+Counts from a full run of `claude plugin test plugins/keepaway-repo` on macOS with Claude Code 2.1.358, on the 0.2.0-beta.26 tree: 667 pass, 0 fail, 9 files. The look self-check (`scripts/keepaway-look-selftest.sh`) is a shell script and is not counted.
 
 ## 🔧 Development
 

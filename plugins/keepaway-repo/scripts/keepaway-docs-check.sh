@@ -80,7 +80,11 @@ for source in "${sources[@]}"; do
     inner="${call#*\[}"
     inner="${inner%\]}"
     IFS=',' read -r -a items <<< "$inner"
-    if ! binary="$(literal "${items[0]}")" || [[ ! "$binary" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    # A binary held in a variable is read from its "// docs-check binary: <variable> = <binary>" line in the same file.
+    if ! binary="$(literal "${items[0]}")"; then
+      binary="$(sed -n "s|^// docs-check binary: $(trim "${items[0]}") = \([A-Za-z0-9._-]*\)$|\1|p" "$source")"
+    fi
+    if [[ ! "$binary" =~ ^[A-Za-z0-9._-]+$ ]]; then
       cannot "$name: a run call whose binary is not a plain literal ($call)"
     fi
     note "$binary" "$name"

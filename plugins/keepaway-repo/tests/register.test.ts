@@ -1,6 +1,6 @@
-// Tests of the hooks module (hooks/register.tsx): the poll runs only while the pane is open and a close stops it, the gh
-// failures draw their lines and keep the sessions, a failed git call is asked again, the /keepaway command writes and
-// clears the override, and no record content reaches the log.
+// Tests of the hooks module (hooks/register.tsx): a poll runs only on a use of the session (a client attaches, the pane
+// opens, a session starts with a surface) and never on a timer, the gh failures draw their lines and keep the sessions, a
+// failed git call is asked again, the /keepaway command writes and clears the override, and no record content reaches the log.
 // The host is stubbed beneath the plugin, as askaway's race tests do: Desktop records, git and gh answer from memory, and
 // gh and git are never run. The drawn pane is read through a mounted drawing.
 import type { On } from 'claude-code'
@@ -9,7 +9,7 @@ import { actionIconEmoji } from '../hooks/action-icons'
 import { RECORD_MAX_BYTES, WAITING_WINDOW_MS } from '../hooks/model'
 import { TURN_MAX_AGE_MS } from '../hooks/turn'
 import { SUMMARY_RETRY_MS } from '../hooks/summary'
-import { TOOL_NAME_MAX, resetDesktopConfigCache, resetLegendMemory, resetLogoMemory, resetStepMemory, resetSummaryMemory } from '../hooks/register'
+import { TOOL_NAME_MAX, resetDesktopConfigCache, resetGhCommand, resetLegendMemory, resetLogoMemory, resetStepMemory, resetSummaryMemory } from '../hooks/register'
 import {
   AVATAR_FETCH_SCRIPT,
   LOGO_FOLDERS,
@@ -33,10 +33,26 @@ const BROKEN_COMMON_DIR = '/work/broken/.git'
 const SELF = 'sess-self'
 const SESSION_ID = 'local_7f3a0001'
 const SESSION = { cwd: REPO_ROOT, surface: 'terminal', isInteractive: true } as const
+const TERMINAL_CLIENT = { surface: 'terminal', clientId: 'terminal:default' } as const
+// A session started with the terminal REPL attached. The start polls nothing while no surface lists; the attach is the one refresh
+// (refreshForUse), so the poll count matches a started and attached session.
+async function startAttached($: Engine): Promise<void> {
+  await $.session.start(SESSION)
+  await $.session.attach(TERMINAL_CLIENT)
+}
+// Fake time passes (a minute by default), then a use of the session (the terminal attaches again): the one refresh a use makes.
+async function useAfter($: Engine, host: Host, ms = POLL_MS): Promise<void> {
+  await host.clock.advance(ms)
+  await $.session.attach(TERMINAL_CLIENT)
+  await host.clock.settle()
+}
+// One use per minute for `minutes` minutes: each is one chance to poll.
+async function useEveryMinute($: Engine, host: Host, minutes: number): Promise<void> {
+  for (let minute = 0; minute < minutes; minute += 1) await useAfter($, host)
+}
 const COMMAND_CONTEXT = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 } } as const
 const PANE_ID = 'repo-work'
 const POLL_MS = 60_000
-const BAND_POLL_MS = 300_000
 const DAY_MS = 24 * 60 * 60 * 1000
 const BAND_TICK_MS = 30_000
 const ISSUE = 106
@@ -67,6 +83,7 @@ const SECRET_TITLE = 'Keep this secret title out of the log'
 // The Desktop config under HOME, read for its sidebar Groups.
 const DESKTOP_CONFIG_DIR = `${HOME}/.config/Claude`
 const DESKTOP_CONFIG_NAME = 'claude_desktop_config.json'
+const MAC_DESKTOP_DIR = `${HOME}/Library/Application Support/Claude`
 const DESKTOP_CONFIG_PATH = `${DESKTOP_CONFIG_DIR}/${DESKTOP_CONFIG_NAME}`
 // The store key of the repo's logo (the page of acme/app's GitHub remote).
 const LOGO_STORE_KEY = logoStoreKeyOf('github.com/acme/app')
@@ -76,11 +93,17 @@ type RawRecord = Record<string, unknown>
 type GhMode = 'ok' | 'missing' | 'timeout' | 'unreadable' | 'cut' | { exitCode: number; stderr: string }
 type StubOptions = {
   gh?: GhMode
+  // The one path gh starts from; every other gh is missing, by name included (the Desktop app's PATH on macOS).
+  ghAt?: string
+  // The Desktop folder of a Mac exists.
+  macDesktop?: boolean
   records?: RawRecord[]
   cliId?: string
   rootRemote?: string
   remotes?: Record<string, string>
   gate?: Promise<void>
+  // Holds the read of the stored step explanations, which a poll makes after its condensed lines.
+  explainsGate?: Promise<void>
   placed?: boolean
   // The first `git remote get-url origin` of this common dir fails (a timeout), then answers as usual.
   failFirstRemoteOf?: string
@@ -138,6 +161,8 @@ type StubOptions = {
   // The text of the Desktop config, read at each call; absent: its folder lists no config.
   desktopConfig?: string
   agentsDenied?: boolean
+  // The surfaces session.surfaces lists, when a test fixes them; absent: the clients that attached and have not detached.
+  surfaces?: string[]
   // Each `$.agent.list()` call takes the next hold, if any, after it has read the agents, so the test sets its read order.
   agentHolds?: Promise<void>[]
   storeKeysDenies?: boolean
@@ -195,6 +220,8 @@ type Host = {
   argvs: string[][]
   // The gh and glab calls with the directory each ran from (the engine's process.run cwd).
   remoteCalls: { argv: string[]; cwd: string | undefined }[]
+  // The `$.agent.list()` calls made: the band's tick and the turn events make them, a repo poll does not.
+  agentLists: number
   toasts: string[]
   logs: string[]
   store: Map<string, unknown>
@@ -233,10 +260,12 @@ function stubHost(on: On, options: StubOptions = {}): Host {
   resetSummaryMemory()
   resetStepMemory()
   resetLegendMemory()
+  resetGhCommand()
   const records = options.records ?? [OWN_RECORD]
   const host: Host = {
     argvs: [],
     remoteCalls: [],
+    agentLists: 0,
     toasts: [],
     logs: [],
     store: new Map(),
@@ -287,7 +316,8 @@ function stubHost(on: On, options: StubOptions = {}): Host {
     (options.logoStoreRefuses === true && key.startsWith('logo')) ||
     (options.legendStoreRefuses === true && key === 'legendOpen') ||
     (options.langStoreRefuses === true && key === 'lang')
-  on('store.get', (_$, event) => {
+  on('store.get', async (_$, event) => {
+    if (event.key === 'explains') await options.explainsGate
     if (refusesKey(event.key)) return refuse('logo store unavailable')
     return {
       value: host.store.get(event.key) ?? (options.lookLogos !== true && event.key === LOGO_STORE_KEY ? seededLogo : undefined),
@@ -319,6 +349,7 @@ function stubHost(on: On, options: StubOptions = {}): Host {
         },
   )
   on('agent.list', async () => {
+    host.agentLists += 1
     const agents = options.agents ?? []
     const hold = options.agentHolds?.shift()
     if (hold !== undefined) await hold
@@ -370,7 +401,20 @@ function stubHost(on: On, options: StubOptions = {}): Host {
     if (content === undefined || options.unreadable?.includes(event.path) === true) return refuse(`fs.read refused: ${event.path}`)
     return { value: content }
   })
-  on('fs.exists', (_$, event) => ({ value: files.has(event.path) || folders.has(event.path) }))
+  on('fs.exists', (_$, event) => ({
+    value: files.has(event.path) || folders.has(event.path) || (options.macDesktop === true && event.path === MAC_DESKTOP_DIR),
+  }))
+  // The kit has no roster of attached clients: attach and detach keep one here, and session.surfaces lists its surfaces.
+  const attachedSurfaces = new Map<string, string>()
+  on('session.attach', (_$, e) => {
+    attachedSurfaces.set(e.clientId, e.surface)
+    return { clientId: e.clientId }
+  })
+  on('session.detach', (_$, e) => {
+    attachedSurfaces.delete(e.clientId)
+    return { clientId: e.clientId }
+  })
+  on('session.surfaces', () => ({ value: options.surfaces ?? [...attachedSurfaces.values()] }))
   const failedReads = new Map<string, number>()
   on('process.run', async (_$, event) => {
     const argv = [...event.argv]
@@ -400,7 +444,9 @@ function stubHost(on: On, options: StubOptions = {}): Host {
       const alias = argv[2] ?? ''
       return valueOr(argv, processOutput(`user git\nhostname ${options.sshHosts?.[alias] ?? alias}\nport 22\n`))
     }
-    if (argv[0] === 'gh' && (options.gh === 'missing' || options.gh === 'timeout')) return refuse(REJECTION_OF[options.gh])
+    const isGh = argv[0] === 'gh' || argv[0]?.endsWith('/gh') === true
+    if (isGh && options.ghAt !== undefined && argv[0] !== options.ghAt) return refuse(REJECTION_OF.missing)
+    if (isGh && (options.gh === 'missing' || options.gh === 'timeout')) return refuse(REJECTION_OF[options.gh])
     if (argv[0] === 'glab') {
       if (options.glabTimesOut === true && argv[1] === '--version') return refuse(REJECTION_OF.timeout)
       return valueOr(argv, glabAnswerOf(argv, options))
@@ -411,7 +457,7 @@ function stubHost(on: On, options: StubOptions = {}): Host {
         ? valueOr(argv, processOutput('', 0, 'curl: (6) Could not resolve host'))
         : valueOr(argv, processOutput(options.avatarBase64))
     }
-    if (argv[0] === 'gh') {
+    if (isGh) {
       const answer = await ghAnswerOf(argv, options)
       return valueOr(argv, options.gh === 'cut' && answer !== undefined ? { ...answer, isStdoutTruncated: true } : answer)
     }
@@ -628,19 +674,19 @@ async function expectClean(host: Host, $: Engine): Promise<void> {
 
 test('the poll runs at open and on each minute while the pane is open', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const atOpen = ghCalls(host)
   expect(atOpen).toBe(4)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(atOpen + 4)
   await expectClean(host, $)
 })
 
 test('gh missing keeps the sessions and draws its line', async ($: Engine, on) => {
   const host = stubHost(on, { gh: 'missing' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
@@ -648,6 +694,46 @@ test('gh missing keeps the sessions and draws its line', async ($: Engine, on) =
   expect(drawn).toContain('gh not found: showing sessions only')
   expect(drawn).toContain('Fix disk full')
 })
+
+for (const path of [`${HOME}/.local/bin/gh`, '/opt/homebrew/bin/gh', '/usr/local/bin/gh']) {
+  test(`gh off the PATH is found at ${path}, and later calls go straight to it`, async ($: Engine, on) => {
+    const host = stubHost(on, { ghAt: path })
+    await startAttached($)
+    await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+    await host.clock.settle()
+    expect(await drawnPane($)).not.toContain('gh not found')
+    expect(host.logs.some(line => line.includes('gh missing'))).toBe(false)
+    expect(host.argvs.filter(argv => argv[0] === path).length).toBe(4)
+    const byName = ghCalls(host)
+    await useAfter($, host)
+    expect(host.argvs.filter(argv => argv[0] === path).length).toBe(8)
+    expect(ghCalls(host)).toBe(byName)
+  })
+}
+
+test('gh installed after a miss is found by the next poll', async ($: Engine, on) => {
+  const options: StubOptions = { gh: 'missing' }
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(await drawnPane($)).toContain('gh not found')
+  options.gh = 'ok'
+  options.ghAt = '/usr/local/bin/gh'
+  await useAfter($, host)
+  expect(await drawnPane($)).not.toContain('gh not found')
+})
+
+for (const [macDesktop, folder] of [[true, MAC_DESKTOP_DIR], [false, DESKTOP_CONFIG_DIR]] as const) {
+  test(`the Desktop records and config are read under ${folder}`, async ($: Engine, on) => {
+    const host = stubHost(on, { macDesktop, env: { KEEPAWAY_DESKTOP_SESSIONS: '' } })
+    await startAttached($)
+    await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+    await host.clock.settle()
+    expect(host.listed).toContain(`${folder}/claude-code-sessions`)
+    expect(host.listed).toContain(folder)
+  })
+}
 
 const GH_FAILURES: [string, GhMode, string][] = [
   ['gh-auth', { exitCode: 1, stderr: 'To get started with GitHub CLI, please run: gh auth login' }, 'gh is not signed in'],
@@ -658,7 +744,7 @@ const GH_FAILURES: [string, GhMode, string][] = [
 for (const [name, gh, line] of GH_FAILURES) {
   test(`${name}: its failure draws its line and the sessions stay`, async ($: Engine, on) => {
     stubHost(on, { gh })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     const drawn = await drawnPane($)
     expect(drawn).toContain(line)
@@ -668,7 +754,7 @@ for (const [name, gh, line] of GH_FAILURES) {
 
 test('/keepaway issue <n> sets this window override, issue none clears it', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue 106', ...COMMAND_CONTEXT })
   const stored = host.store.get(`override:${SESSION_ID}`) as { issue: number } | undefined
   expect(stored?.issue).toBe(106)
@@ -678,9 +764,10 @@ test('/keepaway issue <n> sets this window override, issue none clears it', asyn
 })
 
 // #18: /keepaway issue confirms in the session's language and refreshes with the pane closed; lang rejects extra words.
-test('#18: /keepaway issue 12 with the pane closed stores the override, toasts it, and polls issue 12 without waiting for the band cadence', async ($: Engine, on) => {
+test('#18: /keepaway issue 12 with the pane closed stores the override, toasts it, and polls issue 12 without waiting for a later use', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
+  await host.clock.settle()
   await $.command.run({ command: 'keepaway', args: 'issue 12', ...COMMAND_CONTEXT })
   expect(host.store.get(`override:${SESSION_ID}`)).toMatchObject({ issue: 12 })
   expect(host.toasts).toEqual(['Issue set to #12'])
@@ -711,7 +798,7 @@ const USAGE_TOAST = 'Usage: /keepaway open | issue <n> | issue none | lang en|pt
 
 test('a bad /keepaway argument toasts and changes nothing', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue abc', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'frobnicate', ...COMMAND_CONTEXT })
   expect(host.toasts).toEqual([USAGE_TOAST, USAGE_TOAST])
@@ -720,7 +807,7 @@ test('a bad /keepaway argument toasts and changes nothing', async ($: Engine, on
 
 test('/keepaway issue in a window that is not a Desktop session toasts and sets nothing', async ($: Engine, on) => {
   const host = stubHost(on, { cliId: 'sess-unknown' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue 106', ...COMMAND_CONTEXT })
   expect(host.toasts).toEqual(['This window is not a Desktop session: nothing to set'])
   expect([...host.store.keys()]).toEqual([])
@@ -728,7 +815,7 @@ test('/keepaway issue in a window that is not a Desktop session toasts and sets 
 
 test('/keepaway lang stores the choice and draws the pane in it; auto removes the choice', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'lang pt-BR', ...COMMAND_CONTEXT })
   expect(host.store.get('lang')).toBe('pt')
   // The pane is drawn in Portuguese: its loading line, or its footer once the poll has landed.
@@ -740,7 +827,7 @@ test('/keepaway lang stores the choice and draws the pane in it; auto removes th
 test('a window that maps to an issue asks gh for it in a fifth call', async ($: Engine, on) => {
   const host = stubHost(on)
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(5)
@@ -749,7 +836,7 @@ test('a window that maps to an issue asks gh for it in a fifth call', async ($: 
 
 test('a window that maps to no issue makes no fifth gh call', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
@@ -771,7 +858,7 @@ test('pm1-8: a milestone counts its issues from GraphQL, not from REST, which co
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 5, closed_issues: 5, due_on: null }])
   // GraphQL counts one open and one closed issue, no PR: the pane reads these.
   const host = stubHost(on, { issues, milestones, milestoneCounts: [{ number: 23, open: 1, closed: 1 }] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain('1 of 2 issues closed')
@@ -781,7 +868,7 @@ test('pm1-8: more than 500 open issues flag the list partial, and the milestone 
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 0, closed_issues: 0, due_on: null }])
   // The list is cut at 500 rows; the milestone's 600 open issues are counted by GraphQL, not by the cut list.
   const host = stubHost(on, { issues: issueList(501), milestones, milestoneCounts: [{ number: 23, open: 600, closed: 4 }] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -793,7 +880,7 @@ test('pm1-8: more than 500 open issues flag the list partial, and the milestone 
 test('pm1-8: when the milestone totals query fails, the milestone keeps its REST counts and the failed call is logged', async ($: Engine, on) => {
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 5, closed_issues: 5, due_on: null }])
   const host = stubHost(on, { milestones, milestoneCounts: 'fail' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain('5 of 10 items closed')
@@ -804,12 +891,12 @@ test('pm1-9: all closed is drawn only from exact counts, never from a REST zero 
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 0, closed_issues: 2, due_on: null }])
   const options: StubOptions = { milestones, milestoneCounts: 'fail' }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).not.toContain('all closed')
   options.milestoneCounts = [{ number: 23, open: 0, closed: 2 }]
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(await drawnPane($)).toContain('all closed')
 })
 
@@ -817,24 +904,26 @@ test('gh3-5: a PR that closes an issue of another repo maps no issue here: no vi
   const host = stubHost(on, {
     openPrs: [{ number: 40, title: 'Closes elsewhere', headRefName: 'feature/disk', closesOther: [12] }],
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   expect(host.argvs.some(argv => isIssueView(argv))).toBe(false)
 })
 
-test('the closed pane polls on the band cadence: once at session start, then every 5 minutes, never each minute', async ($: Engine, on) => {
+test('a closed pane polls once at session start and then never, over 30 minutes of band draws with no use', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(POLL_MS * 2)
+  // Each minute the band is drawn, as the idle band redraws: a closed pane's draw starts no poll.
+  for (let minute = 0; minute < 30; minute += 1) {
+    await host.clock.advance(POLL_MS)
+    const band = await $.ui.mount({ plugin: 'keepaway-repo', surface: 'terminal', component: 'AbovePrompt', props: {} as never })
+    await band.unmount()
+    await host.clock.settle()
+  }
   expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(BAND_POLL_MS - POLL_MS * 2)
-  expect(ghCalls(host)).toBe(8)
-  await host.clock.advance(BAND_POLL_MS)
-  expect(ghCalls(host)).toBe(12)
 })
 
 test('state2-3: a session.start during a poll in flight polls for the new session once that poll settles', async ($: Engine, on) => {
@@ -848,7 +937,7 @@ test('state2-3: a session.start during a poll in flight polls for the new sessio
   })
   const options: StubOptions = { issues: ISSUE_LIST_JSON }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The old poll reads 'Old issue' while it is in flight; the new session's poll is held until the old one has settled.
@@ -856,8 +945,8 @@ test('state2-3: a session.start during a poll in flight polls for the new sessio
     { number: 8, title: 'Old issue', updatedAt: '2026-10-20T16:00:00Z', url: 'https://github.com/acme/app/issues/8', milestone: null, labels: [] },
   ])
   options.gate = gate
-  await host.clock.advance(POLL_MS)
-  await $.session.start(SESSION)
+  await useAfter($, host)
+  await startAttached($)
   options.gate = newerGate
   release()
   await host.clock.settle()
@@ -874,155 +963,39 @@ test('state2-3: a session.start during a poll in flight polls for the new sessio
   expect(await drawnPane($)).not.toContain('Old issue')
 })
 
-test('state2-3: a new session polls at once, though the last poll is within the closed cadence', async ($: Engine, on) => {
+test('state2-3: a new session polls at once, though the last poll was 30 s ago', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   await host.clock.advance(BAND_TICK_MS)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(8)
 })
 
-test('KEEPAWAY_BAND_POLL_MS sets the closed cadence', async ($: Engine, on) => {
-  const host = stubHost(on, { env: { KEEPAWAY_BAND_POLL_MS: '120000' } })
-  await $.session.start(SESSION)
-  await host.clock.settle()
-  expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(POLL_MS * 2)
-  expect(ghCalls(host)).toBe(8)
-})
-
-test('st-1: a session.start clears the window issue the band reads, before its poll settles', async ($: Engine, on) => {
-  const options: StubOptions = {}
-  const host = stubHost(on, options)
-  host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  expect(await bandDrawn($)).toContain(`#${ISSUE}`)
-  options.gate = NEVER()
-  await $.session.start(SESSION)
-  await host.clock.settle()
-  expect(await bandDrawn($)).not.toContain(`#${ISSUE}`)
-})
-
-test('st-4: an agent read that began under the previous session writes no count into the new one', async ($: Engine, on) => {
-  let release: () => void = () => undefined
-  const hold = new Promise<void>(resolve => {
-    release = resolve
-  })
-  const options: StubOptions = { agents: [{ id: 'agent-1', status: 'running' }] }
-  const host = stubHost(on, options)
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  options.agentHolds = [hold]
-  // The band tick reads one running agent and waits on its hold; the session ends before that read is released.
-  await host.clock.advance(BAND_TICK_MS)
-  await $.session.start(SESSION)
-  release()
-  await host.clock.settle()
-  expect(await bandDrawn($)).not.toContain('1 agent')
-})
-
-test('st-5: an override set while a poll is at its window issue is polled again once that poll settles', async ($: Engine, on) => {
+test('a poll in flight blocks a use refresh: an attach while the refresh runs starts no second poll', async ($: Engine, on) => {
   let release: () => void = () => undefined
   const gate = new Promise<void>(resolve => {
     release = resolve
   })
-  const options: StubOptions = {}
-  const host = stubHost(on, options)
-  host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  // The next poll waits at its `gh issue view` (106), past the point where it has read the override.
-  options.viewGate = gate
-  await host.clock.advance(POLL_MS)
-  await $.command.run({ command: 'keepaway', args: 'issue 8', ...COMMAND_CONTEXT })
-  options.viewGate = undefined
+  const host = stubHost(on, { gate })
+  await startAttached($)
+  await host.clock.advance(10_000)
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  expect(ghCalls(host)).toBe(4)
   release()
   await host.clock.settle()
-  expect(viewedIssues(host)).toContain('8')
-})
-
-test('st-6: a session that starts with a failed repo read polls no repo of the session before it', async ($: Engine, on) => {
-  const options: StubOptions = {}
-  const host = stubHost(on, options)
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  const before = ghCalls(host)
-  options.repoDenies = true
-  await $.session.start(SESSION)
-  await host.clock.settle()
-  expect(ghCalls(host)).toBe(before)
-})
-
-test('st-8: a session that starts while two abandoned polls hold the slots polls once one of them settles', async ($: Engine, on) => {
-  let release: () => void = () => undefined
-  const gate = new Promise<void>(resolve => {
-    release = resolve
-  })
-  const options: StubOptions = {}
-  const host = stubHost(on, options)
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  options.gate = gate
-  // Two polls hang past their deadline (at one and two minutes); the poll at three minutes is skipped.
-  await host.clock.advance(3 * POLL_MS)
-  expect(host.logs.some(line => line.startsWith('keepaway: poll skipped ('))).toBe(true)
-  await $.session.start(SESSION)
-  const before = ghCalls(host)
-  release()
-  await host.clock.settle()
-  // The new session's poll starts as soon as one abandoned poll settles, with no clock advance.
-  expect(ghCalls(host)).toBe(before + 4)
-})
-
-test('sp-3: a poll that fails late, after a session.start, draws no failure line for the new session', async ($: Engine, on) => {
-  const options: StubOptions = { gate: NEVER() }
-  const host = stubHost(on, options)
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await $.session.start(SESSION)
-  options.gate = NEVER()
-  // The first poll fails at its deadline, after the session changed; the new session's poll hangs too, so no snapshot exists.
-  await host.clock.advance(POLL_DEADLINE_MS)
-  await host.clock.settle()
-  expect(host.logs).toContain('keepaway: poll failed (PollDeadline)')
-  const drawn = await drawnPane($)
-  expect(drawn).toContain('Loading the repo...')
-  expect(drawn).not.toContain('Could not read the repo: state unknown')
-})
-
-// KEEPAWAY_POLL_MS: a value that is not a whole number of at least MIN_POLL_MS (1 s) falls back to the one-minute cadence (sp-5).
-for (const raw of ['500', '1.5', '']) {
-  test(`sp-5: KEEPAWAY_POLL_MS='${raw}' falls back to the one-minute cadence`, async ($: Engine, on) => {
-    const host = stubHost(on, { env: { KEEPAWAY_POLL_MS: raw } })
-    await $.session.start(SESSION)
-    await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-    await host.clock.settle()
-    expect(ghCalls(host)).toBe(4)
-    await host.clock.advance(POLL_MS - 1)
-    expect(ghCalls(host)).toBe(4)
-    await host.clock.advance(1)
-    expect(ghCalls(host)).toBe(8)
-  })
-}
-
-test('sp-5: a valid KEEPAWAY_POLL_MS sets the open cadence', async ($: Engine, on) => {
-  const host = stubHost(on, { env: { KEEPAWAY_POLL_MS: '120000' } })
-  await $.session.start(SESSION)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(POLL_MS)
-  expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(POLL_MS)
+})
+
+test('a client attaching refreshes a closed pane once', async ($: Engine, on) => {
+  const host = stubHost(on)
+  await startAttached($)
+  await host.clock.settle()
+  await useAfter($, host)
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  await host.clock.settle()
   expect(ghCalls(host)).toBe(8)
 })
 
@@ -1038,35 +1011,304 @@ const closer = {
   },
 }
 
-test('B1: closing the pane stops its timer, so no poll runs while it is closed', { plugins: [closer] }, async ($: Engine, on) => {
+test('session.attach polls once, and a second attach inside USAGE_REFRESH_MS starts nothing', async ($: Engine, on) => {
   const host = stubHost(on)
   await $.session.start(SESSION)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(0)
+  await $.session.attach(TERMINAL_CLIENT)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  await host.clock.advance(POLL_MS - 1)
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  await host.clock.advance(1)
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:second' })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+})
+
+test('a session with no surface attached and its pane never opened polls nothing and runs no band tick over 30 minutes', async ($: Engine, on) => {
+  const host = stubHost(on)
+  await $.session.start(SESSION)
+  await host.clock.settle()
+  const listsAtStart = host.agentLists
+  for (let minute = 0; minute < 30; minute += 1) await host.clock.advance(POLL_MS)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(0)
+  // Only the host clock offset is read at session start: no gh, git or other process runs.
+  expect(host.argvs.filter(argv => argv[0] !== 'date')).toEqual([])
+  expect(host.agentLists).toBe(listsAtStart)
+})
+
+test('a session.start with no surface polls nothing', async ($: Engine, on) => {
+  const host = stubHost(on)
+  await $.session.start(SESSION)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(0)
+})
+
+test('a session.start with a surface attached polls once', async ($: Engine, on) => {
+  const host = stubHost(on, { surfaces: ['terminal'] })
+  await $.session.start(SESSION)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+})
+
+test('the pane opening polls once per opening, throttled by USAGE_REFRESH_MS', { plugins: [closer] }, async ($: Engine, on) => {
+  const host = stubHost(on, { surfaces: [] })
+  await $.session.start(SESSION)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(0)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  // Opened again with no close between: the same opening, nothing more.
   await host.clock.advance(POLL_MS)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  // A close and a reopening inside the throttle window starts nothing; one after it polls again.
+  await $.command.run({ command: 'close-pane', args: '', ...COMMAND_CONTEXT })
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+  await $.command.run({ command: 'close-pane', args: '', ...COMMAND_CONTEXT })
+  await host.clock.advance(POLL_MS - 1)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+})
+
+// A model that does not answer stores no brief, so no brief repoll adds to the polls these three count.
+const NO_BRIEF = { isAnswered: false, reason: 'no reply' } as const
+
+test('opening the pane right after a closed-pane poll polls once more, so the condensed lines load', { plugins: [closer] }, async ($: Engine, on) => {
+  const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
+  const calls = stubModel(on, NO_BRIEF)
+  await startAttached($)
+  await host.clock.settle()
+  await host.clock.advance(5_000)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+  expect(calls).toHaveLength(1)
+  // The last poll saw the pane open: a reopening inside the throttle window adds none.
+  await $.command.run({ command: 'close-pane', args: '', ...COMMAND_CONTEXT })
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+})
+
+test('opening the pane while a poll is in flight, before its condensed lines, adds no poll: that poll loads them', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const host = stubHost(on, { gate, transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
+  const calls = stubModel(on, NO_BRIEF)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  release()
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  expect(calls).toHaveLength(1)
+})
+
+test('opening the pane while a poll is in flight, after it skipped the condensed lines, queues one more poll', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const options: StubOptions = { explainsGate: gate, transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } }
+  const host = stubHost(on, options)
+  const calls = stubModel(on, NO_BRIEF)
+  await startAttached($)
+  await host.clock.settle()
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  expect(calls).toHaveLength(0)
+  release()
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(8)
+  expect(calls).toHaveLength(1)
+})
+
+test('turn.start, turn.complete and prompt edits start no poll', async ($: Engine, on) => {
+  const host = stubHost(on)
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  // The kit has nothing beneath the prompt events: these bottom hooks answer as the engine's box does.
+  on('prompt.edit', (_$, e) => ({ text: e.text, cursor: e.cursor }))
+  on('prompt.change', (_$, e) => ({ text: e.text, cursor: e.cursor }))
+  await startAttached($)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+  await host.clock.advance(POLL_MS * 2)
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as never)
+  await $.prompt.edit({ origin: { kind: 'person' }, text: '', cursor: 0, start: 0, end: 0, inputText: 'x' } as never)
+  await $.prompt.change({ text: 'x', cursor: 1, origin: { kind: 'person' } } as never)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
+})
+
+test('the band tick starts on attach, and stops on the last detach, not while a second client is attached', async ($: Engine, on) => {
+  const host = stubHost(on)
+  const tickLists = async (): Promise<number> => {
+    const before = host.agentLists
+    await host.clock.advance(BAND_TICK_MS)
+    return host.agentLists - before
+  }
+  await $.session.start(SESSION)
+  await host.clock.settle()
+  expect(await tickLists()).toBe(0)
+  await $.session.attach(TERMINAL_CLIENT)
+  expect(await tickLists()).toBeGreaterThan(0)
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  await $.session.detach({ clientId: 'desktop:default' })
+  expect(await tickLists()).toBeGreaterThan(0)
+  await $.session.detach({ clientId: TERMINAL_CLIENT.clientId })
+  expect(await tickLists()).toBe(0)
+})
+
+test('st-1: a session.start clears the window issue the band reads, before its poll settles', async ($: Engine, on) => {
+  const options: StubOptions = {}
+  const host = stubHost(on, options)
+  host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(await bandDrawn($)).toContain(`#${ISSUE}`)
+  options.gate = NEVER()
+  await startAttached($)
+  await host.clock.settle()
+  expect(await bandDrawn($)).not.toContain(`#${ISSUE}`)
+})
+
+test('st-4: an agent read that began under the previous session writes no count into the new one', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const hold = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const options: StubOptions = { agents: [{ id: 'agent-1', status: 'running' }] }
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  options.agentHolds = [hold]
+  // The band tick reads one running agent and waits on its hold; the session ends before that read is released.
+  await host.clock.advance(BAND_TICK_MS)
+  await startAttached($)
+  release()
+  await host.clock.settle()
+  expect(await bandDrawn($)).not.toContain('1 agent')
+})
+
+test('st-5: an override set while a poll is at its window issue is polled again once that poll settles', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const options: StubOptions = {}
+  const host = stubHost(on, options)
+  host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  // The next poll waits at its `gh issue view` (106), past the point where it has read the override.
+  options.viewGate = gate
+  await useAfter($, host)
+  await $.command.run({ command: 'keepaway', args: 'issue 8', ...COMMAND_CONTEXT })
+  options.viewGate = undefined
+  release()
+  await host.clock.settle()
+  expect(viewedIssues(host)).toContain('8')
+})
+
+test('st-6: a session that starts with a failed repo read polls no repo of the session before it', async ($: Engine, on) => {
+  const options: StubOptions = {}
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  const before = ghCalls(host)
+  options.repoDenies = true
+  await startAttached($)
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(before)
+})
+
+test('st-8: a session that starts during the second stuck poll is logged as skipped at the cap and polls once a slot frees', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const options: StubOptions = {}
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  options.gate = gate
+  // The first stuck poll passes its deadline; the second is in flight when the session starts, so its poll is queued.
+  for (let use = 0; use < 2; use += 1) await useAfter($, host)
+  await startAttached($)
+  const before = ghCalls(host)
+  await host.clock.advance(POLL_DEADLINE_MS)
+  expect(host.logs.some(line => line.startsWith('keepaway: poll skipped ('))).toBe(true)
+  expect(ghCalls(host)).toBe(before)
+  release()
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(before + 4)
+})
+
+test('st-8: a session that starts while two abandoned polls hold the slots polls once one of them settles', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const options: StubOptions = {}
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  options.gate = gate
+  // Two polls hang past their deadline (the uses at one and two minutes); the use at three minutes starts none.
+  for (let use = 0; use < 3; use += 1) await useAfter($, host)
+  expect(ghCalls(host)).toBe(12)
+  await startAttached($)
+  const before = ghCalls(host)
+  release()
+  await host.clock.settle()
+  // The new session's poll starts as soon as one abandoned poll settles, with no clock advance.
+  expect(ghCalls(host)).toBe(before + 4)
+})
+
+test('sp-3: a poll that fails late, after a session.start, draws no failure line for the new session', async ($: Engine, on) => {
+  const options: StubOptions = { gate: NEVER() }
+  const host = stubHost(on, options)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await startAttached($)
+  options.gate = NEVER()
+  // The first poll fails at its deadline, after the session changed; the new session's poll hangs too, so no snapshot exists.
+  await host.clock.advance(POLL_DEADLINE_MS)
+  await host.clock.settle()
+  expect(host.logs).toContain('keepaway: poll failed (PollDeadline)')
+  const drawn = await drawnPane($)
+  expect(drawn).toContain('Loading the repo...')
+  expect(drawn).not.toContain('Could not read the repo: state unknown')
+})
+
+test('B1: closing the pane leaves no recurring poll, so time alone polls nothing while it is closed', { plugins: [closer] }, async ($: Engine, on) => {
+  const host = stubHost(on)
+  await startAttached($)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
   await $.command.run({ command: 'close-pane', args: '', ...COMMAND_CONTEXT })
   await host.clock.advance(POLL_MS * 2)
   expect(ghCalls(host)).toBe(8)
-})
-
-test('an open pane moves the timer to the pane cadence of one minute, and the band cadence returns on close', { plugins: [closer] }, async ($: Engine, on) => {
-  const host = stubHost(on)
-  await $.session.start(SESSION)
-  await host.clock.settle()
-  expect(ghCalls(host)).toBe(4)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(POLL_MS)
-  expect(ghCalls(host)).toBe(8)
-  await host.clock.advance(POLL_MS * 4)
-  expect(ghCalls(host)).toBe(24)
-  await $.command.run({ command: 'close-pane', args: '', ...COMMAND_CONTEXT })
-  await host.clock.advance(POLL_MS * 4)
-  expect(ghCalls(host)).toBe(24)
-  await host.clock.advance(BAND_POLL_MS)
-  expect(ghCalls(host)).toBe(28)
 })
 
 test('no overlapping polls: a tick during a slow poll starts nothing', async ($: Engine, on) => {
@@ -1076,20 +1318,20 @@ test('no overlapping polls: a tick during a slow poll starts nothing', async ($:
   })
   const host = stubHost(on, { gate })
   // The first poll starts at session start and waits on the gate. Opening the pane asks for a poll during it: none starts.
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   // The gate holds for less than the poll deadline (F07), so the poll is still running at the next tick, and that tick starts nothing.
   await host.clock.advance(30_000)
   expect(ghCalls(host)).toBe(4)
   release()
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
 })
 
 test('W5: a pane the engine does not place starts once a render places it', async ($: Engine, on) => {
   const host = stubHost(on, { placed: false })
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
@@ -1098,7 +1340,7 @@ test('W5: a pane the engine does not place starts once a render places it', asyn
   host.placed = true
   await drawnPane($)
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
 })
 
@@ -1109,7 +1351,7 @@ test('W3: a git call that failed is asked again on the next poll, not kept as a 
     gitAnchors: [{ commonDir: SIBLING_COMMON_DIR }],
   })
   const host = stubHost(on, { records: [OWN_RECORD, sibling], failFirstRemoteOf: SIBLING_COMMON_DIR })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const asksAtOpen = remoteAsks(host, SIBLING_COMMON_DIR)
@@ -1118,7 +1360,7 @@ test('W3: a git call that failed is asked again on the next poll, not kept as a 
   const atOpen = await drawnPane($)
   expect(atOpen).toContain('Sibling worktree session')
   expect(atOpen).toContain(GIT_FAILED_LINE)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(remoteAsks(host, SIBLING_COMMON_DIR)).toBeGreaterThan(asksAtOpen)
   const later = await drawnPane($)
   expect(later).toContain('Sibling worktree session')
@@ -1128,19 +1370,19 @@ test('W3: a git call that failed is asked again on the next poll, not kept as a 
 test('a remote read that succeeds is cached: the next poll asks git nothing for it', async ($: Engine, on) => {
   const cached = recordOf('local_7f3a0010', { title: 'Cached worktree session', cwd: '/work/cached', gitAnchors: [{ commonDir: '/work/cached/.git' }] })
   const host = stubHost(on, { records: [OWN_RECORD, cached] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const asksAtOpen = remoteAsks(host, '/work/cached/.git')
   expect(asksAtOpen).toBeGreaterThan(0)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(remoteAsks(host, '/work/cached/.git')).toBe(asksAtOpen)
 })
 
 test('CR1: a record whose cwd is outside any git repo is not a candidate and sets no git-failed', async ($: Engine, on) => {
   const loose = recordOf('local_7f3a0005', { title: 'Loose chat in Documents', cwd: '/home/u/Documents', gitAnchors: [] })
   const host = stubHost(on, { records: [OWN_RECORD, loose], nonRepoCwds: ['/home/u/Documents'] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1159,7 +1401,7 @@ test('a record whose common dir git says is not a repository is left out: no git
     records: [OWN_RECORD, stale],
     gitErrors: { [STALE_COMMON_DIR]: `fatal: not a git repository: '${STALE_COMMON_DIR}'` },
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1179,7 +1421,7 @@ test('a git failure that is not a not-a-repository answer still gives git-failed
     records: [OWN_RECORD, broken],
     gitErrors: { [BROKEN_COMMON_DIR]: `fatal: bad config line 1 in file ${BROKEN_COMMON_DIR}` },
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1190,7 +1432,7 @@ test('a git failure that is not a not-a-repository answer still gives git-failed
 
 test('ux4-2: a first poll with no repo context draws the failure line, not Loading', async ($: Engine, on) => {
   const host = stubHost(on, { repoDenies: true })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1211,7 +1453,7 @@ test('pm1-9: an open issue of a closed milestone is drawn under that milestone t
     },
   ])
   const host = stubHost(on, { issues })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1224,7 +1466,7 @@ test('the override prune keeps the override of a session in another repo, since 
   const other = recordOf('local_7f3a0500', { title: 'Other repo session', cwd: '/work/other', gitAnchors: [{ commonDir: OTHER_COMMON_DIR }] })
   const host = stubHost(on, { records: [OWN_RECORD, other], remotes: { [OTHER_COMMON_DIR]: OTHER_REMOTE } })
   host.store.set('override:local_7f3a0500', { issue: 9, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.store.has('override:local_7f3a0500')).toBe(true)
@@ -1234,7 +1476,7 @@ test('the override prune keeps the override of a session in another repo, since 
 
 test('gh takes owner and name as strings (-f, W2)', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const graphql = host.argvs.find(argv => argv.includes('graphql'))
@@ -1248,7 +1490,7 @@ test('S6: an override whose session no record lists, or that is 30 days old, is 
   host.store.set('override:local_ffff9999', { issue: 5, ts: 0 })
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
   host.store.set('override:local_7f3a0002', { issue: 7, ts: -31 * DAY_MS })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect([...host.store.keys()].filter(key => key.startsWith('override:'))).toEqual([`override:${SESSION_ID}`])
@@ -1270,7 +1512,7 @@ test('S4: a remote on another host with the same owner and name is not this repo
     records: [OWN_RECORD, other, sibling],
     remotes: { [OTHER_COMMON_DIR]: OTHER_REMOTE, [SIBLING_COMMON_DIR]: 'https://github.com/acme/app.git' },
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The poll ran: the GitHub root asked gh for its three lists, and git was asked once for each other record's origin.
@@ -1284,7 +1526,7 @@ test('S4: a remote on another host with the same owner and name is not this repo
 
 test('S4: a root origin that is not on GitHub is no-github mode: no gh call and the no-remote line', async ($: Engine, on) => {
   const host = stubHost(on, { rootRemote: OTHER_REMOTE })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(0)
@@ -1294,7 +1536,7 @@ test('S4: a root origin that is not on GitHub is no-github mode: no gh call and 
 test('S1: at most 2000 Desktop files are read per poll', async ($: Engine, on) => {
   const many = Array.from({ length: 2100 }, (_, index) => recordOf(`local_${String(index).padStart(8, '0')}`))
   const host = stubHost(on, { records: many })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.reads).toBeLessThan(2001)
@@ -1309,7 +1551,7 @@ test('S1: at most 4 x 64 others plus this window are read for their branch per p
     recordOf(`local_${String(index).padStart(8, '0')}`, { lastActivityAt: index, cwd: `/work/app-${index}` }),
   )
   const host = stubHost(on, { records: [OWN_RECORD, ...many] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const branchReads = host.argvs.filter(argv => argv.includes('symbolic-ref') && argv.at(-1) === 'HEAD')
@@ -1327,7 +1569,7 @@ test('S1: a record file over RECORD_MAX_BYTES is skipped unread and not counted 
     sizes: { [recordPath('local_7f3a0010')]: RECORD_MAX_BYTES, [recordPath('local_7f3a0011')]: RECORD_MAX_BYTES + 1 },
   })
   host.store.set('override:local_7f3a0011', { issue: 7, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // This window's record and the one at the cap are read; the one over it is not.
@@ -1355,7 +1597,7 @@ test('an archived session of this repo within 72 h is not drawn, even with an op
     branches: { '/work/archived': 'feature/archived' },
     openPrs: [{ number: 78, title: 'Archived PR', headRefName: 'feature/archived' }],
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1376,7 +1618,7 @@ test('W6: an archived parent is not drawn as a row nor as a label, and its live 
   })
   const child = { ...OWN_RECORD, spawnedFrom: { sessionId: 'local_7f3a0009', title: 'Archived parent' } }
   const host = stubHost(on, { records: [parent, child] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // No membership check asked git for the parent's origin.
@@ -1408,7 +1650,7 @@ test('P4: an archived parent\'s live fork is a └ row of Recents whose timeline
   // The fork link carries no title: the parent's own record names it in the fork's timeline.
   const fork = { ...OWN_RECORD, forkedFromSessionId: parentId }
   const host = stubHost(on, { records: [parent, fork] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const tree = await drawnTree($, 'desktop')
@@ -1438,7 +1680,7 @@ test('P2: an archived parent is a context ancestor: its live spawn is a └ row 
   // The spawn link carries no title: only the parent's own record can name it.
   const child = { ...OWN_RECORD, spawnedFrom: { sessionId: 'local_7f3a0401' } }
   const host = stubHost(on, { records: [parent, child] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const tree = await drawnTree($)
@@ -1458,7 +1700,7 @@ test('P2: a fork of an archived session hangs under the nearest listed ancestor,
   const middle = recordOf('local_7f3a0411', { title: 'Ended middle', isArchived: true, forkedFromSessionId: 'local_7f3a0410' })
   const child = { ...OWN_RECORD, forkedFromSessionId: 'local_7f3a0411' }
   const host = stubHost(on, { records: [grandparent, middle, child] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -1472,7 +1714,7 @@ test('P2: a live parent of another repo is a context ancestor too: the spawn is 
   const parent = recordOf('local_7f3a0412', { title: 'Other repo parent', cwd: '/work/other', gitAnchors: [{ commonDir: OTHER_COMMON_DIR }] })
   const child = { ...OWN_RECORD, spawnedFrom: { sessionId: 'local_7f3a0412' } }
   const host = stubHost(on, { records: [parent, child], remotes: { [OTHER_COMMON_DIR]: OTHER_REMOTE } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const tree = await drawnTree($)
@@ -1500,14 +1742,14 @@ const configReads = (host: Host): number => host.readPaths.filter(path => path =
 test('P2: a fork filed in another Desktop Group than its parent is cut to a titled row under that Group\'s label; with no config it hangs under its parent in Recents', async ($: Engine, on) => {
   const options: StubOptions = { records: [OWN_RECORD, FORK] }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const uncut = await drawnTree($)
   expect(isInGroup(uncut, 'recents', FORK_ID)).toBe(true)
   expect(branchOf(uncut, FORK_ID)).toBe('└')
   options.desktopConfig = CUT_CONFIG
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   const tree = await drawnTree($, 'desktop')
   // The Group's name labels the fork's group in plain bold Text, never Markdown, and the fork's row there carries its title.
   const label = groupLabelIn(tree, 'g-2')
@@ -1524,21 +1766,21 @@ test('P2: a fork filed in another Desktop Group than its parent is cut to a titl
 test('P2: the Desktop config is read once while its mtime holds, and again when it changes', async ($: Engine, on) => {
   const options: StubOptions = { records: [OWN_RECORD, FORK], desktopConfig: CUT_CONFIG }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(configReads(host)).toBe(1)
   const cut = await drawnTree($)
   expect(textIn(groupLabelIn(cut, 'g-2'))).toBe('Beta group')
   expect(isInGroup(cut, 'g-2', FORK_ID)).toBe(true)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   // The second poll ran, and the unchanged config was not read again.
   expect(ghCalls(host)).toBe(8)
   expect(configReads(host)).toBe(1)
   // The fork is filed back with its parent's Group, under a new mtime.
   options.desktopConfig = desktopConfigOf({ [`code:${SESSION_ID}`]: 'g-1', [`code:${FORK_ID}`]: 'g-1' })
   options.mtimes = { [DESKTOP_CONFIG_PATH]: 2 }
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(configReads(host)).toBe(2)
   // The fork is drawn with its parent in the Alpha group, and the Beta group is gone.
   const refiled = await drawnTree($)
@@ -1560,7 +1802,7 @@ const isForkUnderParent = (tree: unknown): boolean => keyedIn(keyedIn(tree, `chi
 for (const [name, config, reads] of NO_GROUP_CONFIGS) {
   test(`P2: ${name} gives no Groups, with no error line, log line or toast`, async ($: Engine, on) => {
     const host = stubHost(on, { records: [OWN_RECORD, FORK], ...config })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     await host.clock.settle()
     // The poll looked for the config in its folder.
@@ -1575,12 +1817,12 @@ for (const [name, config, reads] of NO_GROUP_CONFIGS) {
 test('P2: a config folder whose listing fails keeps the last Groups read, with no error line, log line or toast', async ($: Engine, on) => {
   const options: StubOptions = { records: [OWN_RECORD, FORK], desktopConfig: CUT_CONFIG }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(isInGroup(await drawnTree($), 'g-2', FORK_ID)).toBe(true)
   options.unlistable = [DESKTOP_CONFIG_DIR]
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   // The next poll was refused the folder, and the cut of the first poll stays: the Group's name still labels the fork's group.
   expect([...new Set(host.denies)]).toEqual([`fs.list refused: ${DESKTOP_CONFIG_DIR}`])
   const tree = await drawnTree($)
@@ -1606,7 +1848,7 @@ test('P2: no content of the Desktop config reaches the log', async ($: Engine, o
   })
   // gh times out, so the poll logs its failure lines.
   const host = stubHost(on, { gh: 'timeout', records: [OWN_RECORD, FORK], desktopConfig })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The config was read and used: the pane still draws, with the Group's name as a label, and only the pane holds it.
@@ -1618,7 +1860,7 @@ test('P2: no content of the Desktop config reaches the log', async ($: Engine, o
 
 test('S2: control characters in a record title never reach the drawn pane', async ($: Engine, on) => {
   stubHost(on, { records: [recordOf(SESSION_ID, { cliSessionId: SELF, title: '\u001b]0;evil\u0007Title' })] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   const drawn = await drawnPane($)
   expect(drawn).toContain('evil')
@@ -1637,7 +1879,7 @@ function expectNoRecordContent(host: Host): void {
 
 test('no record content reaches the log: each line names only a failure', async ($: Engine, on) => {
   const host = stubHost(on, { gh: 'timeout', records: [recordOf(SESSION_ID, { cliSessionId: SELF, title: SECRET_TITLE })] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expectNoRecordContent(host)
@@ -1655,7 +1897,7 @@ for (const [name, failure] of LOG_FAILURES) {
   test(`no record content reaches the log on ${name}`, async ($: Engine, on) => {
     const records = [recordOf(SESSION_ID, { cliSessionId: SELF, title: SECRET_TITLE }), SECRET_RECORD]
     const host = stubHost(on, { ...failure, records })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     await host.clock.settle()
     expectNoRecordContent(host)
@@ -1677,7 +1919,7 @@ test('two agents still running draw the working icon with 2 agents, and the idle
     { id: 'agent-2', status: 'running' },
   ]
   const host = stubHost(on, { agents })
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   await host.clock.advance(BAND_TICK_MS)
   const running = await bandDrawn($)
@@ -1691,30 +1933,30 @@ test('two agents still running draw the working icon with 2 agents, and the idle
 })
 
 test('a repo whose only remote is named github is read from it: the poll runs and the pane names no missing remote', async ($: Engine, on) => {
-  const host = stubHost(on, { noOrigin: { name: 'github', url: 'git@github-claude-global:acme/app.git' } })
-  await $.session.start(SESSION)
+  const host = stubHost(on, { noOrigin: { name: 'github', url: 'git@github-work:acme/app.git' } })
+  await startAttached($)
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   expect(await drawnPane($)).not.toContain('no GitHub remote for this repo')
 })
 
-test('a band draw starts the poll when no session.start ran in this module instance (a reloaded module)', async ($: Engine, on) => {
+test('a band draw of a closed pane starts no poll when no session.start ran in this module instance (a reloaded module)', async ($: Engine, on) => {
   const host = stubHost(on)
   const band = await $.ui.mount({ plugin: 'keepaway-repo', surface: 'terminal', component: 'AbovePrompt', props: {} as never })
   await band.unmount()
   await host.clock.settle()
-  expect(ghCalls(host)).toBe(4)
-  await host.clock.advance(BAND_POLL_MS)
-  expect(ghCalls(host)).toBe(8)
+  expect(ghCalls(host)).toBe(0)
+  await host.clock.advance(POLL_MS * 5)
+  expect(ghCalls(host)).toBe(0)
 })
 
 test('state2-2: a new session drops the previous session\'s turn, so the band draws the idle icon', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.turn.start({ text: 'work', turnId: 't1' })
   expect(await bandDrawn($)).toContain(actionIconEmoji('working'))
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   const idle = await bandDrawn($)
   expect(idle).toContain(actionIconEmoji('idle'))
@@ -1723,14 +1965,14 @@ test('state2-2: a new session drops the previous session\'s turn, so the band dr
 
 test('state2-2: a tool call with no turn start infers a running turn', async ($: Engine, on) => {
   stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.tool.call({ tool: 'Bash' })
   expect(await bandDrawn($)).toContain(actionIconEmoji('working'))
 })
 
 test('state2-2: a turn past TURN_MAX_AGE_MS with no end event draws the idle icon on the band tick', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.turn.start({ text: 'work', turnId: 't1' })
   await host.clock.advance(TURN_MAX_AGE_MS - BAND_TICK_MS)
   expect(await bandDrawn($)).toContain(actionIconEmoji('working'))
@@ -1742,7 +1984,7 @@ test('state2-2: a turn past TURN_MAX_AGE_MS with no end event draws the idle ico
 
 test('the band redraws each minute while idle, so the time since the last turn moves', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   const drawnBefore = await bandDrawn($)
   const before = host.redraws
@@ -1773,7 +2015,7 @@ const NEVER = (): Promise<void> => new Promise<void>(() => undefined)
 
 test('F01: only the 100-PR cap was hit, and the snapshot is truncated so the partial-list line is drawn', async ($: Engine, on) => {
   stubHost(on, { prTotal: 101 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   expect(await drawnPane($)).toContain('list is partial')
 })
@@ -1781,12 +2023,12 @@ test('F01: only the 100-PR cap was hit, and the snapshot is truncated so the par
 test('F02: a failed session.repo read keeps the last repo context: the poll goes on and no no-remote line appears', async ($: Engine, on) => {
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const before = ghCalls(host)
   options.repoDenies = true
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBeGreaterThan(before)
   const drawn = await drawnPane($)
   expect(drawn).not.toContain(NO_REMOTE_LINE)
@@ -1794,9 +2036,9 @@ test('F02: a failed session.repo read keeps the last repo context: the poll goes
 })
 
 test('F02: a git timeout reading the origin keeps the last repo context: no no-remote line', async ($: Engine, on) => {
-  const options: StubOptions = { noOrigin: { name: 'github', url: 'git@github-claude-global:acme/app.git' } }
+  const options: StubOptions = { noOrigin: { name: 'github', url: 'git@github-work:acme/app.git' } }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).not.toContain(NO_REMOTE_LINE)
@@ -1805,7 +2047,7 @@ test('F02: a git timeout reading the origin keeps the last repo context: no no-r
   expect(rootAsks('origin')).toBe(1)
   expect(rootAsks('remote')).toBe(1)
   options.originTimesOut = true
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   // The poll after the change asked git for the origin once, and its timeout is not read as no origin: no remote listing follows.
   expect(rootAsks('origin')).toBe(2)
   expect(rootAsks('remote')).toBe(1)
@@ -1820,7 +2062,7 @@ test('F05: archived records take no candidate slot, so a live session behind 100
   )
   const live = recordOf('local_7f3a0100', { title: 'Old live session', lastActivityAt: 0 })
   stubHost(on, { records: [OWN_RECORD, live, ...archived] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   const drawn = await drawnPane($)
   expect(drawn).toContain('Old live session')
@@ -1830,11 +2072,11 @@ test('F05: archived records take no candidate slot, so a live session behind 100
 test('F07: a poll whose call never settles fails at its deadline, keeps the last sessions and logs the failure name', async ($: Engine, on) => {
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = NEVER()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
   await host.clock.advance(POLL_DEADLINE_MS)
   expect(host.logs).toContain('keepaway: poll failed (PollDeadline)')
@@ -1848,11 +2090,11 @@ test('F07: a poll slower than its 30 s deadline is abandoned, and its late resul
   })
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = gate
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.advance(50_000)
   options.issues = JSON.stringify([SLOW_ISSUE])
   release()
@@ -1863,21 +2105,21 @@ test('F07: a poll slower than its 30 s deadline is abandoned, and its late resul
 
 test('the band flags a snapshot with errors as data error', async ($: Engine, on) => {
   stubHost(on, { gh: { exitCode: 1, stderr: 'boom' } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   expect(await bandDrawn($)).toContain('data error')
 })
 
 test('a clean snapshot draws no data error flag', async ($: Engine, on) => {
   stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   expect(await bandDrawn($)).not.toContain('data error')
 })
 
 test('a snapshot whose only error is no-remote draws no data error in the band', async ($: Engine, on) => {
   const host = stubHost(on, { rootRemote: OTHER_REMOTE })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain(NO_REMOTE_LINE)
@@ -1891,7 +2133,7 @@ const checkCall = ($: Engine, id: string, approver: 'host' | 'person' | undefine
 test('waiting: the band draws the waiting icon while the engine asks the person about a tool call, and drops it when the call runs', async ($: Engine, on) => {
   const options: StubOptions = { permission: 'ask' }
   stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.turn.start({ text: 'work', turnId: 't1' })
   await checkCall($, 'call-a')
   expect(await bandDrawn($)).toContain(actionIconEmoji('waiting'))
@@ -1904,7 +2146,7 @@ test('waiting: the band draws the waiting icon while the engine asks the person 
 test('waiting: a verdict other than ask answers the ask of its own call, so an answered question does not keep the waiting icon', async ($: Engine, on) => {
   const options: StubOptions = { permission: 'ask' }
   stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.turn.start({ text: 'work', turnId: 't1' })
   await checkCall($, 'call-a')
   expect(await bandDrawn($)).toContain(actionIconEmoji('waiting'))
@@ -1992,7 +2234,7 @@ test('#15: a query ask with no call id does not set the waiting icon', async ($:
 
 test('waiting: no Askaway folder is read, so an Askaway question cannot light the band', async ($: Engine, on) => {
   const host = stubHost(on, {})
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.listed.some(path => path.includes('askaway'))).toBe(false)
@@ -2007,7 +2249,7 @@ const STOPPED_SUMMARY = { status_category: 'blocked', status_detail: 'Waiting', 
 test('D7: another session whose summary says it stopped blocked, within 24 h, draws its waiting icon and its needs line', async ($: Engine, on) => {
   const stopped = recordOf('local_7f3a0020', { title: 'Stopped session', cliSessionId: 'sess-stopped', postTurnSummary: STOPPED_SUMMARY })
   const host = stubHost(on, { records: [OWN_RECORD, stopped] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2023,7 +2265,7 @@ test('D7: a malformed summary is no data: the session draws as an ordinary row w
     recordOf('local_7f3a0023', { title: 'Summary with no text', cliSessionId: 'sess-c', postTurnSummary: { status_category: 'blocked', needs_action: 7 } }),
   ]
   const host = stubHost(on, { records: [OWN_RECORD, ...malformed] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2042,7 +2284,7 @@ test('D7: a stopped session older than 24 h takes the normal rule: no waiting ic
   const host = stubHost(on, { records: [OWN_RECORD, stopped] })
   // The clock moves past the window before the pane opens: a poll per minute while open would make the advance slow.
   await host.clock.advance(WAITING_WINDOW_MS + POLL_MS)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2059,7 +2301,7 @@ const UNFLAGGED_GH_CASES: [string, GhMode, string][] = [
 for (const [error, gh, line] of UNFLAGGED_GH_CASES) {
   test(`ux-8: a ${error} draws no data error in the band`, async ($: Engine, on) => {
     const host = stubHost(on, { gh })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     await host.clock.settle()
     expect(await drawnPane($)).toContain(line)
@@ -2069,7 +2311,7 @@ for (const [error, gh, line] of UNFLAGGED_GH_CASES) {
 
 test('F07: a poll that throws before its snapshot write logs the failure name, not silence', async ($: Engine, on) => {
   const host = stubHost(on, { storeKeysDenies: true })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.logs.some(line => line.startsWith('keepaway: poll failed ('))).toBe(true)
@@ -2078,46 +2320,20 @@ test('F07: a poll that throws before its snapshot write logs the failure name, n
 test('F14: a poll that failed at its deadline clears the polling flag, so the next tick polls again', async ($: Engine, on) => {
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = NEVER()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
   await host.clock.advance(POLL_DEADLINE_MS)
-  await host.clock.advance(POLL_MS)
-  expect(ghCalls(host)).toBe(12)
-})
-
-// A render polls when a full cadence has passed since the last poll began (resumePolling), so after a deadline it retries too.
-test('F14: after a poll failed at its deadline, a render a full cadence after that poll began polls again, before the next tick', async ($: Engine, on) => {
-  const options: StubOptions = {}
-  const host = stubHost(on, options)
-  await $.session.start(SESSION)
-  await host.clock.settle()
-  // The pane opens 10 s after the first poll: its ticks fall at 70 s and 130 s, and the open starts no poll.
-  await host.clock.advance(10_000)
-  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
-  await host.clock.settle()
-  expect(ghCalls(host)).toBe(4)
-  options.gate = NEVER()
-  // At 60 s a render starts the poll that hangs; the tick at 70 s starts nothing beside it, and its deadline falls at 90 s.
-  await host.clock.advance(50_000)
-  await drawnPane($)
-  await host.clock.advance(POLL_DEADLINE_MS)
-  expect(ghCalls(host)).toBe(8)
-  expect(host.logs).toContain('keepaway: poll failed (PollDeadline)')
-  await host.clock.advance(30_000)
-  expect(ghCalls(host)).toBe(8)
-  // At 120 s, before the tick at 130 s, a render finds a full cadence since the failed poll began and polls again.
-  await drawnPane($)
-  await host.clock.advance(0)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(12)
 })
 
 test('F11: a running tool name is drawn without control characters and within its length cap', async ($: Engine, on) => {
   stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.turn.start({ text: 'work', turnId: 't1' })
   await $.tool.call({ tool: `mcp__vendor\u001b]0;evil\u0007__${'z'.repeat(200)}` })
   const band = await bandDrawn($)
@@ -2135,12 +2351,12 @@ test('F11: a running tool name is drawn without control characters and within it
 test('F13: a gh timeout after a good poll keeps the last good issues and draws its line', async ($: Engine, on) => {
   const options: StubOptions = { issues: ISSUE_LIST_JSON }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain('1 open issue')
   options.gh = 'timeout'
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   const drawn = await drawnPane($)
   expect(drawn).toContain('1 open issue')
   expect(drawn).toContain('GitHub did not answer in time')
@@ -2157,8 +2373,8 @@ test('#19: a number gh does not have is asked once across polls, with no error l
   await $.session.start(SESSION)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
+  await useAfter($, host)
   expect(viewCalls(host)).toBe(1)
   expect(host.logs.some(line => line.includes('gh issue call failed'))).toBe(false)
 })
@@ -2170,9 +2386,9 @@ test('#19: a closed issue outside the open list is fetched once within its five-
   await $.session.start(SESSION)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
-  for (let poll = 0; poll < 4; poll++) await host.clock.advance(POLL_MS)
+  for (let poll = 0; poll < 4; poll++) await useAfter($, host)
   expect(viewCalls(host)).toBe(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(viewCalls(host)).toBe(2)
 })
 
@@ -2183,7 +2399,7 @@ test('#19: a real gh failure marks the window issue stale and is asked again on 
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const first = viewCalls(host)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(viewCalls(host)).toBeGreaterThan(first)
   expect(host.logs.some(line => line.includes('gh issue call failed'))).toBe(true)
 })
@@ -2262,7 +2478,7 @@ const GH_FAILURE_KINDS: [string, GhMode][] = [
 for (const [kind, gh] of GH_FAILURE_KINDS) {
   test(`a gh failure logs its kind: ${kind}`, async ($: Engine, on) => {
     const host = stubHost(on, { gh })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     await host.clock.settle()
     expect(host.logs).toContain(`keepaway: gh issue call failed (${kind})`)
@@ -2274,7 +2490,7 @@ for (const [kind, gh] of GH_FAILURE_KINDS) {
 test('F17: an agent list that rejects still lets the band redraw on its tick, and logs the failure name', async ($: Engine, on) => {
   const options: StubOptions = { agents: [{ id: 'agent-1', status: 'running' }] }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   await host.clock.advance(BAND_TICK_MS)
   const before = host.redraws
@@ -2286,7 +2502,7 @@ test('F17: an agent list that rejects still lets the band redraw on its tick, an
 
 test('a file in the records folder that is not a session record is ignored: no data error beside valid records', async ($: Engine, on) => {
   stubHost(on, { records: [OWN_RECORD], strayFiles: ['scheduled-tasks.json', 'deleted_0a1b2c3d'] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   expect(await bandDrawn($)).not.toContain('data error')
   expect(await drawnPane($)).not.toContain('could not be read')
@@ -2294,7 +2510,7 @@ test('a file in the records folder that is not a session record is ignored: no d
 
 test('F18: a records folder that cannot be listed draws no records line', async ($: Engine, on) => {
   const host = stubHost(on, { unlistable: [`${RECORDS}/org/user`] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The scan reached the folder and was refused: no line because nothing could be read, not because no scan ran.
@@ -2307,7 +2523,7 @@ test('F18: a records folder that cannot be listed draws no records line', async 
 // The other half of F18: a record in a folder that was listed, whose file cannot be read, is counted and draws the records line.
 test('F18: a listed record file that cannot be read draws the records line, and the band flags it', async ($: Engine, on) => {
   const host = stubHost(on, { records: [OWN_RECORD, recordOf('local_7f3a0012')], unreadable: [recordPath('local_7f3a0012')] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2324,7 +2540,7 @@ test('F21: an override stamped after the poll started survives its prune, and a 
   const records = [OWN_RECORD, recordOf('local_7f3a0002', { cliSessionId: 'sess-two' })]
   const host = stubHost(on, { records, gate })
   host.store.set('override:local_7f3a0002', { issue: 7, ts: -1 })
-  await $.session.start(SESSION)
+  await startAttached($)
   // The mock clock starts at 0, so the poll starts at 0. The override is stamped at 1, while the poll waits on its gh calls:
   // after the poll's start, and before the poll prunes the store.
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 1 })
@@ -2337,7 +2553,7 @@ test('F21: an override stamped after the poll started survives its prune, and a 
 test('F08: a window that maps to an issue whose view fails reads #106 in the band, never no issue', async ($: Engine, on) => {
   const host = stubHost(on, { gh: { exitCode: 1, stderr: 'synthetic failure' } })
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const band = await bandDrawn($)
@@ -2351,7 +2567,7 @@ test('R2-01: an override is kept while a record cannot be read, since the scan i
   const unreadable = recordOf('local_7f3a0009', { title: 'x'.repeat(5000) })
   const host = stubHost(on, { records: [OWN_RECORD, unreadable] })
   host.store.set('override:local_7f3a0009', { issue: 7, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(host.store.has('override:local_7f3a0009')).toBe(true)
 })
@@ -2360,14 +2576,14 @@ test('R2-01: an override of a record past the 2000-file cap is kept', async ($: 
   const many = Array.from({ length: 2100 }, (_, index) => recordOf(`local_${String(index).padStart(8, '0')}`))
   const host = stubHost(on, { records: many })
   host.store.set('override:local_00002050', { issue: 7, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(host.store.has('override:local_00002050')).toBe(true)
 })
 
 test('R2-02: a gh call that exits 0 with unreadable stdout draws the gh-failed line', async ($: Engine, on) => {
   const host = stubHost(on, { gh: 'unreadable' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2375,15 +2591,15 @@ test('R2-02: a gh call that exits 0 with unreadable stdout draws the gh-failed l
   expect(drawn).toContain('Fix disk full')
 })
 
-test('R2-03: a failing poll keeps the cadence, so renders between two polls do not poll again', async ($: Engine, on) => {
+test('R2-03: a failing poll keeps the throttle, so renders between two polls do not poll again', async ($: Engine, on) => {
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   options.storeKeysDenies = true
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBe(8)
   for (let draw = 0; draw < 3; draw += 1) {
     await drawnPane($)
@@ -2408,7 +2624,7 @@ test('R2-04: a poll that misses its deadline writes its late result when no newe
   })
   const options: StubOptions = { gate }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.advance(POLL_DEADLINE_MS)
   expect(host.logs).toContain('keepaway: poll failed (PollDeadline)')
@@ -2417,7 +2633,7 @@ test('R2-04: a poll that misses its deadline writes its late result when no newe
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Late issue')
   options.gh = { exitCode: 1, stderr: 'GraphQL: API rate limit already exceeded for user ID 1.' }
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   const drawn = await drawnPane($)
   expect(drawn).toContain('GitHub rate limit: showing data last read')
   expect(drawn).toContain('Late issue')
@@ -2433,23 +2649,23 @@ test('#26: a rate limit stops GitHub reads until the retry time, the wait double
   await host.clock.settle()
   expect(ghCalls(host)).toBe(4)
   options.gh = RATE_LIMITED
-  await host.clock.advance(POLL_MS) // +1 min: limited, wait 2 min
+  await useAfter($, host) // +1 min: limited, wait 2 min
   expect(ghCalls(host)).toBe(8)
   expect(await drawnPane($)).toContain('GitHub rate limit: showing data last read')
-  await host.clock.advance(POLL_MS) // +2 min: before the retry time, no gh call
+  await useAfter($, host) // +2 min: before the retry time, no gh call
   expect(ghCalls(host)).toBe(8)
-  await host.clock.advance(POLL_MS) // +3 min: retry, limited again, wait 4 min
+  await useAfter($, host) // +3 min: retry, limited again, wait 4 min
   expect(ghCalls(host)).toBe(12)
-  await host.clock.advance(3 * POLL_MS) // +4 to +6 min: no gh call
+  await useEveryMinute($, host, 3) // +4 to +6 min: no gh call
   expect(ghCalls(host)).toBe(12)
-  await host.clock.advance(POLL_MS) // +7 min: retry
+  await useAfter($, host) // +7 min: retry
   expect(ghCalls(host)).toBe(16)
   options.gh = undefined
-  await host.clock.advance(7 * POLL_MS) // +8 to +14 min: the wait of 8 min from the limited retry at +7 holds
+  await useEveryMinute($, host, 7) // +8 to +14 min: the wait of 8 min from the limited retry at +7 holds
   expect(ghCalls(host)).toBe(16)
-  await host.clock.advance(POLL_MS) // +15 min: retry, a good read, the wait is cleared
+  await useAfter($, host) // +15 min: retry, a good read, the wait is cleared
   expect(ghCalls(host)).toBe(20)
-  await host.clock.advance(POLL_MS) // +16 min: every minute again
+  await useAfter($, host) // +16 min: every minute again
   expect(ghCalls(host)).toBe(24)
 })
 
@@ -2460,7 +2676,7 @@ test('#26: a GitHub error line names the age of the last good read, in en and pt
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gh = { exitCode: 1, stderr: 'something unexpected' }
-  await host.clock.advance(12 * POLL_MS)
+  await useEveryMinute($, host, 12)
   expect(await drawnPane($)).toContain('GitHub did not answer as expected: showing data last read 12 min ago')
   await $.command.run({ command: 'keepaway', args: 'lang pt-BR', ...COMMAND_CONTEXT })
   await host.clock.settle()
@@ -2483,15 +2699,16 @@ test('R2-04: a late poll result is discarded when a newer poll already wrote', a
   })
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = gate
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   // The held poll has made its gh calls. The polls after it run at once, and the first of them writes the newer list.
   options.gate = undefined
   options.issues = JSON.stringify([NEWER_ISSUE])
-  await host.clock.advance(POLL_DEADLINE_MS + 2 * POLL_MS)
+  await host.clock.advance(POLL_DEADLINE_MS)
+  await useAfter($, host)
   expect(await drawnPane($)).toContain('Newer issue')
   options.issues = JSON.stringify([LATE_ISSUE])
   release()
@@ -2501,26 +2718,30 @@ test('R2-04: a late poll result is discarded when a newer poll already wrote', a
   expect(drawn).not.toContain('Late issue')
 })
 
-test('a poll past its deadline is abandoned, and at most two abandoned polls run before the next poll is skipped', async ($: Engine, on) => {
+test('a poll past its deadline is abandoned, and at most two abandoned polls run before the next use starts nothing', async ($: Engine, on) => {
   let release: () => void = () => undefined
   const gate = new Promise<void>(resolve => {
     release = resolve
   })
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = gate
-  // Two stuck polls make 6 gh calls; the polls after them are skipped with a log line, however long the hang lasts.
-  await host.clock.advance(20 * POLL_MS)
-  expect(ghCalls(host)).toBe(12)
+  // Two stuck polls make 8 gh calls on top of the first poll's 4; the uses after them start nothing, however long the hang lasts.
+  for (let use = 0; use < 2; use += 1) await useAfter($, host)
+  // A repoll queued behind the second stuck poll finds both slots taken when that one passes its deadline: it is logged as skipped.
+  await $.command.run({ command: 'keepaway', args: 'summary on', ...COMMAND_CONTEXT })
+  await host.clock.advance(POLL_DEADLINE_MS)
   expect(host.logs.some(line => line.startsWith('keepaway: poll skipped ('))).toBe(true)
-  await host.clock.advance(20 * POLL_MS)
+  for (let use = 0; use < 18; use += 1) await useAfter($, host)
+  expect(ghCalls(host)).toBe(12)
+  for (let use = 0; use < 20; use += 1) await useAfter($, host)
   expect(ghCalls(host)).toBe(12)
   release()
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(ghCalls(host)).toBeGreaterThan(9)
 })
 
@@ -2531,7 +2752,7 @@ test('a band read that finishes after a newer read is discarded, so an ended age
   })
   const options: StubOptions = { agents: [{ id: 'agent-1', status: 'running' }] }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.agentHolds = [hold]
@@ -2555,7 +2776,7 @@ test('DL7: a session with an open PR is drawn even when it is older than the 64 
     branches: { '/work/old': 'feature/old' },
     openPrs: [{ number: 77, title: 'Old PR', headRefName: 'feature/old' }],
   })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The header counts the listed sessions; the cap hides rows past 20. 65: this window, the 63 newest others and the old session its open PR keeps.
@@ -2564,7 +2785,7 @@ test('DL7: a session with an open PR is drawn even when it is older than the 64 
 
 test('gh3-2: the PR list asks GraphQL for isCrossRepository', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(host.argvs.some(argv => argv.some(part => part.includes('isCrossRepository')))).toBe(true)
 })
@@ -2584,7 +2805,7 @@ for (const [name, fork, drawn] of [
       branches: { '/work/old': 'feature/old' },
       openPrs: [{ number: 77, title: 'Old PR', headRefName: 'feature/old', isCrossRepository: fork }],
     })
-    await $.session.start(SESSION)
+    await startAttached($)
     await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
     await host.clock.settle()
     // As DL7: the header counts the listed sessions, which the row cap does not change (65 with the old session, 64 without).
@@ -2610,7 +2831,7 @@ test('DL8: an override past its 30-day TTL is not used when the scan failed', as
   // The clock moves on before any timer runs, so the override set at time 0 is 31 days old when the poll reads it.
   await host.clock.advance(31 * DAY_MS)
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.argvs.some(argv => isIssueView(argv) && issueNumberOf(argv) === String(ISSUE))).toBe(false)
@@ -2618,7 +2839,7 @@ test('DL8: an override past its 30-day TTL is not used when the scan failed', as
 
 test('DL10: exactly 500 open issues draw no partial-list line, since gh is asked for one more', async ($: Engine, on) => {
   const host = stubHost(on, { issues: issueList(500) })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.argvs.some(argv => argv.includes('list') && argv.includes('501'))).toBe(true)
@@ -2627,7 +2848,7 @@ test('DL10: exactly 500 open issues draw no partial-list line, since gh is asked
 
 test('DL10: 501 open issues draw the partial-list line with the first 500 kept', async ($: Engine, on) => {
   const host = stubHost(on, { issues: issueList(501) })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain('list is partial (first 500)')
@@ -2635,7 +2856,7 @@ test('DL10: 501 open issues draw the partial-list line with the first 500 kept',
 
 test('DL11: a tag named like the checked-out branch does not make it heads/<name>, so the default branch reads no commits', async ($: Engine, on) => {
   const host = stubHost(on, { branches: { [REPO_ROOT]: 'main' }, tags: ['main'] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.argvs.some(argv => argv.includes('log'))).toBe(false)
@@ -2643,7 +2864,7 @@ test('DL11: a tag named like the checked-out branch does not make it heads/<name
 
 test('DL11: an unborn branch is not a git failure', async ($: Engine, on) => {
   const host = stubHost(on, { branches: { [REPO_ROOT]: 'main' }, unborn: [REPO_ROOT] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).not.toContain('git failed')
@@ -2653,7 +2874,7 @@ test('DL11: a detached HEAD is no branch and no git failure', async ($: Engine, 
   const host = stubHost(on, { detached: [REPO_ROOT] })
   // An issue for this window draws its details, whose Branch line shows the branch the poll read.
   host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const branchReads = host.argvs.filter(argv => argv.includes('symbolic-ref') && argv.at(-1) === 'HEAD')
@@ -2682,7 +2903,7 @@ test('a branch with no commit of its own reads none, even when its log answer is
 
 test('DL13: a last commit with an empty subject is still a commit', async ($: Engine, on) => {
   const host = stubHost(on, { log: `${'a'.repeat(40)}\t1700000000\t` })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // Each timeline row is keyed by its session and index: the session's start, plus the commit.
@@ -2696,7 +2917,7 @@ const COMMIT_LINK = `](https://github.com/acme/app/commit/${COMMIT_SHA})`
 // The window's session drawn with the given git log answer: the timeline of this window, after a `/keepaway open`.
 async function drawnAfterOpen(on: On, $: Engine, surface: 'desktop' | 'terminal', log: string): Promise<string> {
   const host = stubHost(on, { log })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   return drawnPane($, surface)
@@ -2704,7 +2925,7 @@ async function drawnAfterOpen(on: On, $: Engine, surface: 'desktop' | 'terminal'
 
 test('a commit id from git log reaches its commit link: the 40-hex id read with %H links to /commit/<id> on the desktop', async ($: Engine, on) => {
   const host = stubHost(on, { log: `${COMMIT_SHA}\t1700000000\tfix the thing` })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.argvs.some(argv => argv.includes('--format=%H%x09%ct%x09%s%x1f%b%x1e'))).toBe(true)
@@ -2758,7 +2979,7 @@ test('two sessions with two origins: each title opens its own session, and neith
     gitAnchors: [{ commonDir: `${OTHER_FOLDER}/.git` }],
   })
   const host = stubHost(on, { records: [OWN_RECORD, OTHER], remotes: { [`${OTHER_FOLDER}/.git`]: 'https://github.com/Acme/App.git' } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const desktop = await drawnPane($, 'desktop')
@@ -2770,7 +2991,7 @@ test('two sessions with two origins: each title opens its own session, and neith
 
 test('SP5-1: /keepaway open or issue with extra words toasts usage and changes nothing', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open extra', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'issue 106 extra', ...COMMAND_CONTEXT })
   expect(host.toasts).toEqual([USAGE_TOAST, USAGE_TOAST])
@@ -2783,15 +3004,15 @@ test('SP5-1: /keepaway open or issue with extra words toasts usage and changes n
 test('ST3 guard: a newer poll after a deadline failure draws its data', async ($: Engine, on) => {
   const options: StubOptions = {}
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   options.gate = NEVER()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.advance(POLL_DEADLINE_MS)
   options.gate = undefined
   options.issues = JSON.stringify([NEWER_ISSUE])
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Newer issue')
 })
@@ -2813,7 +3034,7 @@ test('DL9: a PR closing more issues than the page holds links no issue, since it
   // The page holds 50 references, 17 the lowest of them; GitHub holds 60, so a lower one may sit past the page.
   const closes = Array.from({ length: 50 }, (_, index) => index + 17)
   const host = stubHost(on, { openPrs: [{ number: 5, title: 'Wide PR', headRefName: 'feature/disk', closes, closesTotal: 60 }] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(prQueryOf(host)).toContain('closingIssuesReferences(first: 50) { totalCount nodes { number repository { nameWithOwner } } }')
@@ -2823,7 +3044,7 @@ test('DL9: a PR closing more issues than the page holds links no issue, since it
 test('DL9: a PR with 11 closing issues links the lowest, the 11th, since the page holds 50', async ($: Engine, on) => {
   const closes = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 12]
   const host = stubHost(on, { openPrs: [{ number: 5, title: 'Wide PR', headRefName: 'feature/disk', closes }] })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(prQueryOf(host)).toContain('closingIssuesReferences(first: 50)')
@@ -2832,7 +3053,7 @@ test('DL9: a PR with 11 closing issues links the lowest, the 11th, since the pag
 
 test('RB1-4: the open milestones are read with --paginate, so a repo past 100 open milestones is not cut silently', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const milestoneCalls = host.argvs.filter(argv => argv[0] === 'gh' && argv.some(arg => arg.includes('/milestones')))
@@ -2842,7 +3063,7 @@ test('RB1-4: the open milestones are read with --paginate, so a repo past 100 op
 test('RB1-5: a malformed issue item is dropped and counted in the log, and the rest is drawn with no failure line', async ($: Engine, on) => {
   const issues = JSON.stringify([...(JSON.parse(ISSUE_LIST_JSON) as unknown[]), MALFORMED_ISSUE])
   const host = stubHost(on, { issues })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.logs).toEqual(['keepaway: gh issue items not readable (1)'])
@@ -2854,7 +3075,7 @@ test('RB1-5: a malformed issue item is dropped and counted in the log, and the r
 
 test('RB1-5: an issue list whose every item is malformed is an unreadable answer: the gh-failed line', async ($: Engine, on) => {
   const host = stubHost(on, { issues: JSON.stringify([MALFORMED_ISSUE, MALFORMED_ISSUE]) })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain(GH_FAILED_LINE)
@@ -2864,7 +3085,7 @@ test('RB1-5: an issue list whose every item is malformed is an unreadable answer
 test('RB1-5: a dropped item does not hide the 501st item, so the partial-list line still shows', async ($: Engine, on) => {
   const issues = JSON.stringify([...(JSON.parse(issueList(500)) as unknown[]), MALFORMED_ISSUE])
   const host = stubHost(on, { issues })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(await drawnPane($)).toContain('list is partial (first 500)')
@@ -2872,7 +3093,7 @@ test('RB1-5: a dropped item does not hide the 501st item, so the partial-list li
 
 test('SE3: a gh answer the engine cut at its stdout cap is unreadable: the gh-failed line, nothing parsed', async ($: Engine, on) => {
   const host = stubHost(on, { gh: 'cut', issues: ISSUE_LIST_JSON })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2886,7 +3107,7 @@ test('SE3: a gh answer over the byte cap, counted in UTF-8 bytes, is unreadable 
   const [issue] = JSON.parse(ISSUE_LIST_JSON) as Record<string, unknown>[]
   const issues = JSON.stringify([{ ...issue, body: 'é'.repeat(GH_OUTPUT_MAX_BYTES / 2 + 1) }])
   const host = stubHost(on, { issues })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2896,7 +3117,7 @@ test('SE3: a gh answer over the byte cap, counted in UTF-8 bytes, is unreadable 
 
 test('SP3-1: both the issue list and the PR list cut draw one partial-list line each, with its own limit', async ($: Engine, on) => {
   const host = stubHost(on, { issues: issueList(501), prTotal: 101 })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const drawn = await drawnPane($)
@@ -2910,7 +3131,7 @@ test('F: a pane with two sessions under Recents, two open issues and two issue b
   // session, so the issue list draws them.
   const records = [{ ...OWN_RECORD, title: 'Fix disk full #1' }, recordOf(otherId, { title: 'Other family #2' })]
   const host = stubHost(on, { records, issues: issueList(4) })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   // The engine refuses the whole draw when two Markdown elements share a key, so the tree is the proof it was drawn.
@@ -2936,20 +3157,20 @@ test('the host UTC offset comes from date +%z at session.start and on each poll;
   const runtimeOffset = -new Date().getTimezoneOffset()
   const options: StubOptions = { utcOffset: '-0300\n' }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(host.argvs).toContainEqual(['date', '+%z'])
   expect(await drawnPane($)).toContain(clockAtEpochZeroIn(-180))
   options.utcOffset = '+0530\n'
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(await drawnPane($)).toContain(clockAtEpochZeroIn(330))
   options.utcOffset = 'UTC\n'
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(await drawnPane($)).toContain(clockAtEpochZeroIn(runtimeOffset))
   options.utcOffset = '-0300\n'
   options.dateMissing = true
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   expect(await drawnPane($)).toContain(clockAtEpochZeroIn(runtimeOffset))
 })
 
@@ -2963,8 +3184,13 @@ const SVG_BYTES = new TextEncoder().encode(LOGO_SVG)
 const TRUNCATED_PNG = LOGO_BYTES.slice(0, -4)
 // The drawn picture of TINY_PNG: the frame pictureDocumentOf builds around it.
 const LOGO_FRAME = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><image href="data:image/png;base64,${TINY_PNG}" width="1" height="1"/></svg>`
-const openPane = async ($: Engine): Promise<void> => {
+// The pane opened before any attach, so the first refresh is the pane's own and it runs with the pane open.
+const openPaneFirst = async ($: Engine): Promise<void> => {
   await $.session.start(SESSION)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+}
+const openPane = async ($: Engine): Promise<void> => {
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
 }
 // The repo logo's drawn picture: the Svg the desktop draws with the logo's alt text (the KeepGlide mark is another Svg).
@@ -3018,7 +3244,7 @@ test('a repo with no logo is stored as none, and not asked again on each poll', 
   expect(contentsCalls(host)).toBe(3)
   expect(host.store.get(LOGO_STORE_KEY)).toMatchObject({ source: null, failed: false })
   expect(repoLogoOf(await drawnTree($, 'desktop'))).toEqual([])
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(3)
 })
@@ -3078,10 +3304,10 @@ test('a failed lookup is logged by its kind, kept for an hour, and the pane stil
   expect(contentsCalls(host)).toBe(1)
   expect(host.store.get(LOGO_STORE_KEY)).toMatchObject({ source: null, failed: true })
   expect(await drawnPane($)).toContain('Fix disk full')
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(1)
-  await host.clock.advance(LOGO_RETRY_MS)
+  await useAfter($, host, LOGO_RETRY_MS)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(2)
 })
@@ -3095,7 +3321,7 @@ test('a store that refuses its writes and reads is logged once per operation, an
   expect(lines.length).toBeGreaterThan(0)
   expect(new Set(lines).size).toBe(lines.length)
   expect(contentsCalls(host)).toBe(3)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(3)
   expect(logoStoreLogs(host)).toEqual(lines)
@@ -3202,7 +3428,7 @@ test('a lock another window holds is respected until it is two minutes old; this
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(0)
   host.store.set(logoLockKeyOf('github.com/acme/app'), { at: -LOGO_LOCK_MS * 2 })
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(1)
   expect(host.store.has(logoLockKeyOf('github.com/acme/app'))).toBe(false)
@@ -3213,17 +3439,17 @@ test('this window\'s issue view is reused while its updatedAt is unchanged, and 
     issues: JSON.stringify([{ number: ISSUE, title: 'Synthetic issue', updatedAt: '2026-10-20T16:00:00Z', url: 'https://github.com/acme/app/issues/106', milestone: null, labels: [] }]),
   }
   const host = stubHost(on, options)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue 106', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   const viewCalls = (): number => host.argvs.filter(argv => argv[0] === 'gh' && isIssueView(argv)).length
   expect(viewCalls()).toBe(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(viewCalls()).toBe(1)
   options.issues = JSON.stringify([{ number: ISSUE, title: 'Synthetic issue', updatedAt: '2026-10-21T09:00:00Z', url: 'https://github.com/acme/app/issues/106', milestone: null, labels: [] }])
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(viewCalls()).toBe(2)
 })
@@ -3264,7 +3490,7 @@ test('a stored logo past its day is looked up again on the next poll, and a fres
   await openPane($)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(contentsCalls(host)).toBe(1)
 })
@@ -3285,7 +3511,7 @@ test('a glab that times out is retried after its hour: the next lookup asks glab
   expect(glabVersionCalls()).toBe(1)
   expect(avatarCalls(host)).toEqual([])
   options.glabTimesOut = false
-  await host.clock.advance(LOGO_RETRY_MS)
+  await useAfter($, host, LOGO_RETRY_MS)
   await host.clock.settle()
   expect(glabVersionCalls()).toBe(2)
   expect(avatarCalls(host)).toEqual(['https://gitlab.example.test/uploads/app.png'])
@@ -3306,7 +3532,7 @@ test('an ssh alias that resolves to github.com is GitHub: its logo comes from gh
   })
   await openPane($)
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(sshCalls(host)).toEqual([['ssh', '-G', 'github-keepglide']])
   expect(contentsCalls(host)).toBe(1)
@@ -3351,7 +3577,7 @@ test('an ssh alias ssh cannot resolve keeps the alias: no gh logo lookup, the pa
   })
   await openPane($)
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(sshCalls(host)).toHaveLength(1)
   expect(contentsCalls(host)).toBe(0)
@@ -3406,11 +3632,10 @@ test('a failed ssh alias lookup is asked again after LOGO_RETRY_MS, not before, 
   await host.clock.settle()
   expect(sshCalls(host)).toHaveLength(1)
   options.sshFails = false
-  await host.clock.advance(LOGO_RETRY_MS - 1)
-  await host.clock.settle()
+  await useAfter($, host, LOGO_RETRY_MS - 1)
   expect(sshCalls(host)).toHaveLength(1)
-  await host.clock.advance(1)
-  await host.clock.settle()
+  // The use must also clear the 60 s throttle of the use just before it.
+  await useAfter($, host)
   expect(sshCalls(host)).toHaveLength(2)
   expect(contentsCalls(host)).toBe(1)
   expect(await drawnPane($, 'desktop')).toContain('acme/app logo')
@@ -3514,10 +3739,10 @@ test('a failed avatar fetch is logged once, kept for an hour, and the pane still
   expect(host.logs).toEqual(['keepaway: logo lookup failed (avatar fetch)'])
   expect(host.store.get(LOGO_STORE_KEY)).toMatchObject({ source: null, failed: true })
   expect(await drawnPane($)).toContain('Fix disk full')
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(avatarCalls(host)).toHaveLength(1)
-  await host.clock.advance(LOGO_RETRY_MS)
+  await useAfter($, host, LOGO_RETRY_MS)
   await host.clock.settle()
   expect(avatarCalls(host)).toHaveLength(2)
 })
@@ -3533,7 +3758,7 @@ const summaryKeys = (host: Host): string[] => [...host.store.keys()].filter(key 
 
 test('a session row draws its summary from the head of its transcript, read by head and never by fs.read (SPEC section 21)', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix the disk full error') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Fix the disk full error')
@@ -3547,7 +3772,7 @@ test('a transcript over 4 MiB gives its summary from the head alone', async ($: 
   const huge = userLine('Map the store writes') + 'x'.repeat(5 * 1024 * 1024)
   expect(huge.length).toBeGreaterThan(4 * 1024 * 1024)
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: huge } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Map the store writes')
@@ -3558,11 +3783,11 @@ test('a transcript over 4 MiB gives its summary from the head alone', async ($: 
 
 test('a session summary is read once: a later poll reads no transcript again', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix the disk full error') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(1)
   expect(await drawnPane($)).toContain('Fix the disk full error')
@@ -3573,23 +3798,23 @@ test('at most five transcripts are read per poll; the rest are read on a later p
   const transcripts = Object.fromEntries(many.map((_, index) => [`${HOME}/.claude/projects/-work-app/sess-${index}.jsonl`, userLine(`Prompt ${index}`)]))
   const host = stubHost(on, { records: [OWN_RECORD, ...many], transcripts: { ...transcripts, [TRANSCRIPT_OWN]: userLine('Own prompt') } })
   // The session start polls alone (the pane is closed): one poll, so at most five transcripts.
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(5)
-  // The band's slow cadence polls again and reads the three that waited.
-  await host.clock.advance(BAND_POLL_MS)
-  await host.clock.settle()
-  expect(headCalls(host)).toHaveLength(8)
-  expect(new Set(headCalls(host).map(argv => argv[3])).size).toBe(8)
+  // The pane's open poll reads the three that waited: a closed pane has no timer of its own.
   await openPane($)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(8)
+  expect(new Set(headCalls(host).map(argv => argv[3])).size).toBe(8)
   expect(await drawnPane($)).toContain('Prompt 6')
+  // A later poll reads none again.
+  await useAfter($, host)
+  expect(headCalls(host)).toHaveLength(8)
 })
 
 test('a transcript with no prompt draws no summary line', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('<system-reminder>Context only</system-reminder>') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).not.toContain('Context only')
@@ -3599,7 +3824,7 @@ test('a transcript with no prompt draws no summary line', async ($: Engine, on) 
 
 test('/keepaway summary off hides the lines and stops transcript reads; on draws them again', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix the disk full error') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'summary off', ...COMMAND_CONTEXT })
   expect(host.toasts).toEqual(['Session summary lines: off'])
   expect(host.store.get('summary')).toBe(false)
@@ -3616,7 +3841,7 @@ test('/keepaway summary off hides the lines and stops transcript reads; on draws
 
 test('/keepaway summary with another word toasts the usage line and stores nothing', async ($: Engine, on) => {
   const host = stubHost(on)
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'summary maybe', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'summary on off', ...COMMAND_CONTEXT })
   expect(host.toasts).toEqual([USAGE_TOAST, USAGE_TOAST])
@@ -3627,7 +3852,7 @@ test('summaries are never stored: the summary:<id> keys an earlier build left ar
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix the disk full error') } })
   host.store.set('summary:old-1', { text: 'Prompt text of an earlier build', ts: 1 })
   host.store.set('summary', true)
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(host.store.has('summary:old-1')).toBe(false)
@@ -3651,7 +3876,7 @@ test('a session row draws its plan steps, read from its transcript with tail fro
       { content: 'Patch the cleaner', status: 'in_progress' },
     ])
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: transcript } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   const pane = await drawnPane($)
@@ -3663,12 +3888,12 @@ test('a session row draws its plan steps, read from its transcript with tail fro
 
 test('a session with no activity since its last read is not read again', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix it') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   const first = tailCalls(host).length
   expect(first).toBe(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(tailCalls(host)).toHaveLength(first)
 })
@@ -3681,8 +3906,7 @@ test('#22: a first user line longer than the head cap gives a final summary with
   await host.clock.settle()
   const first = headCalls(host).length
   expect(first).toBeGreaterThan(0)
-  await host.clock.advance(11 * 60_000)
-  await host.clock.settle()
+  await useAfter($, host, 11 * 60_000)
   expect(headCalls(host)).toHaveLength(first)
   expect(await drawnPane($)).not.toContain('Pasted image')
 })
@@ -3700,8 +3924,7 @@ test('#23: a transcript line longer than the read cap is skipped, and the steps 
   await openPane($)
   await host.clock.settle()
   for (let poll = 0; poll < 6; poll++) {
-    await host.clock.advance(POLL_MS)
-    await host.clock.settle()
+    await useAfter($, host)
   }
   expect(await drawnPane($)).toContain('Later step')
   const offsets = tailCalls(host).map(argv => argv[2])
@@ -3712,11 +3935,11 @@ test('a transcript whose last line has no newline yet keeps that line for the ne
   const whole = userLine('Fix it')
   const half = planLine('2026-11-02T10:19:00Z', [{ content: 'Half written', status: 'in_progress' }]).slice(0, -1)
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: whole + half } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).not.toContain('Half written')
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(tailCalls(host)[1]).toEqual(['tail', '-c', `+${new TextEncoder().encode(whole).length + 1}`, TRANSCRIPT_OWN])
 })
@@ -3725,7 +3948,7 @@ test('a session\'s Earlier button opens its older events, stores the session und
   const steps = Array.from({ length: 7 }, (_, index) => ({ content: `Step ${index + 1}`, status: 'completed' }))
   const transcript = userLine('Fix it') + steps.map((step, index) => planLine(`2026-11-02T10:0${index}:00Z`, steps.slice(0, index + 1))).join('')
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: transcript } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   const key = `earlier-${SESSION_ID}`
@@ -3789,11 +4012,65 @@ test('a finished step with enough of its words is explained by one Haiku call: s
   expect(calls[0]?.prompt).toBe(`<step>${STEP_NAME}</step>\n\n<assistant_text>\n${EXPLAIN_WORDS}\n</assistant_text>`)
   const stored = host.store.get('explains') as Record<string, { text: string; at: number }> | undefined
   expect(stored?.[`${SESSION_ID}|${STEP_AT}|${STEP_NAME}`]?.text).toBe('Skipped the locked files in the cleaner.')
-  // A landed explanation is drawn by the next poll, not by a poll of its own.
-  await host.clock.advance(POLL_MS)
+  // A later poll draws it from the store.
+  await useAfter($, host)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Skipped the locked files in the cleaner.')
   await expectClean(host, $)
+})
+
+// An explanation is drawn in the open pane as soon as it is stored, with no new use of the session and no gh call (SPEC section 24).
+const EXPLAINED = 'Skipped the locked files in the cleaner.'
+
+test('an explanation that lands after its poll settled is drawn in the open pane, with no new poll', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: finishedStepTranscript() } })
+  on('model.complete', async () => {
+    await gate
+    return { value: { isAnswered: true, text: EXPLAINED, usage: NO_USAGE } }
+  })
+  await openPane($)
+  await host.clock.settle()
+  expect(await drawnPane($)).not.toContain(EXPLAINED)
+  const polled = ghCalls(host)
+  release()
+  await host.clock.settle()
+  expect(await drawnPane($)).toContain(EXPLAINED)
+  expect(ghCalls(host)).toBe(polled)
+})
+
+test('an explanation that lands while its poll is still running is drawn by that poll', async ($: Engine, on) => {
+  let release: () => void = () => undefined
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  // The poll waits at its window issue, after it read the stored explanations.
+  const host = stubHost(on, { viewGate: gate, transcripts: { [TRANSCRIPT_OWN]: finishedStepTranscript() } })
+  host.store.set(`override:${SESSION_ID}`, { issue: ISSUE, ts: 0 })
+  stubModel(on, { isAnswered: true, text: EXPLAINED })
+  await openPane($)
+  await host.clock.settle()
+  expect(host.store.get('explains')).toBeDefined()
+  const polled = ghCalls(host)
+  release()
+  await host.clock.settle()
+  expect(await drawnPane($)).toContain(EXPLAINED)
+  expect(ghCalls(host)).toBe(polled)
+})
+
+test('opening the pane after a closed-pane poll that had no model call to make adds no poll', async ($: Engine, on) => {
+  // The one step is in progress and has no words: an open pane would ask nothing either.
+  const transcript = userLine('Fix the disk full error') + planLine('2026-11-02T10:00:00Z', [{ content: STEP_NAME, status: 'in_progress' }])
+  const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: transcript } })
+  await startAttached($)
+  await host.clock.settle()
+  await host.clock.advance(5_000)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
+  await host.clock.settle()
+  expect(ghCalls(host)).toBe(4)
 })
 
 test('at most two explanations start per poll, the newest finished steps first', async ($: Engine, on) => {
@@ -3812,7 +4089,7 @@ test('only a session\'s seven newest steps are explained: the older finished ste
   await openPane($)
   await host.clock.settle()
   for (let poll = 0; poll < 4; poll += 1) {
-    await host.clock.advance(POLL_MS)
+    await useAfter($, host)
     await host.clock.settle()
   }
   const asked = calls.map(call => stepOf(call.prompt))
@@ -3828,10 +4105,10 @@ test('a failed explanation pauses every explanation, not only its own step, unti
   await host.clock.settle()
   expect(calls).toHaveLength(2)
   expect(host.logs).toEqual(['keepaway: step explanation failed (api-error)'])
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(calls).toHaveLength(2)
-  await host.clock.advance(SUMMARY_RETRY_MS)
+  await useAfter($, host, SUMMARY_RETRY_MS)
   await host.clock.settle()
   expect(calls).toHaveLength(4)
   expect(host.logs).toHaveLength(1)
@@ -3844,7 +4121,7 @@ test('both explanations started in one poll are stored, so the next poll asks on
   await openPane($)
   await host.clock.settle()
   expect(Object.keys((host.store.get('explains') ?? {}) as Record<string, unknown>)).toHaveLength(2)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(calls.map(call => stepOf(call.prompt))).toEqual(['Step three', 'Step two', 'Step one'])
 })
@@ -3889,13 +4166,13 @@ test('an explanation still in flight is not asked again by the next poll; once i
   })
   await openPane($)
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(prompts).toHaveLength(1)
   release()
   await host.clock.settle()
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(prompts).toHaveLength(1)
   expect(await drawnPane($)).toContain('Skipped the locked files in the cleaner.')
@@ -3932,10 +4209,10 @@ test('a failed explanation is logged once by its reason, leaves the step drawn a
   expect(calls).toHaveLength(1)
   expect(host.logs).toEqual(['keepaway: step explanation failed (api-error)'])
   expect(await drawnPane($)).toContain(STEP_NAME)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(calls).toHaveLength(1)
-  await host.clock.advance(SUMMARY_RETRY_MS)
+  await useAfter($, host, SUMMARY_RETRY_MS)
   await host.clock.settle()
   expect(calls).toHaveLength(2)
   expect(host.logs).toEqual(['keepaway: step explanation failed (api-error)'])
@@ -3962,7 +4239,7 @@ function stubModel(on: On, reply: { isAnswered: true; text: string } | { isAnswe
 test('a long first prompt is condensed by Haiku once: its line replaces the cut prompt and only the line is stored', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   const calls = stubModel(on, { isAnswered: true, text: 'Handoff: verify the beta.21 layout and ship beta.22' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   await host.clock.settle()
@@ -3972,7 +4249,7 @@ test('a long first prompt is condensed by Haiku once: its line replaces the cut 
   const stored = JSON.stringify(host.store.get('briefs'))
   expect(stored).toContain('Handoff: verify the beta.21 layout')
   expect(stored).not.toContain('Header Repository')
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(calls).toHaveLength(1)
 })
@@ -3981,7 +4258,7 @@ test('a stored condensed line is drawn with no model call', async ($: Engine, on
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   host.store.set('briefs', { [OWN_RECORD.sessionId]: { text: 'Handoff: stored goal line', at: 1 } })
   const calls = stubModel(on, { isAnswered: true, text: 'never asked' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('Handoff: stored goal line')
@@ -3991,13 +4268,13 @@ test('a stored condensed line is drawn with no model call', async ($: Engine, on
 test('a closed pane makes no condensing call on its poll; the call waits for the pane to open', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   const calls = stubModel(on, { isAnswered: true, text: 'Handoff: asked once open' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await host.clock.settle()
   expect(calls).toHaveLength(0)
-  await host.clock.advance(BAND_POLL_MS)
-  await host.clock.settle()
+  await useAfter($, host, 5 * POLL_MS)
   expect(calls).toHaveLength(0)
-  await openPane($)
+  await host.clock.advance(POLL_MS)
+  await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
   expect(calls).toHaveLength(1)
 })
@@ -4014,13 +4291,12 @@ test('with the pane open, one poll starts at most BRIEFS_PER_POLL condensing cal
     await held
     return { value: { isAnswered: true, text: 'never', usage: NO_USAGE } }
   })
-  await openPane($)
+  await openPaneFirst($)
   // The first poll with the pane open asks two of the four; the next poll asks the other two, never two for one session.
   expect(calls.length).toBeLessThanOrEqual(2)
   await host.clock.settle()
   expect(calls).toHaveLength(2)
-  await host.clock.advance(POLL_MS)
-  await host.clock.settle()
+  await useAfter($, host)
   expect(calls).toHaveLength(4)
   expect(new Set(calls).size).toBe(4)
 })
@@ -4044,15 +4320,15 @@ test('two condensed lines that land in the same tick are both stored', async ($:
 test('a failed condensing keeps the cut prompt, is logged once by its reason, and is asked again after SUMMARY_RETRY_MS', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   const calls = stubModel(on, { isAnswered: false, reason: 'api-error' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(await drawnPane($)).toContain('1. Header Repository')
   expect(host.logs).toEqual(['keepaway: session brief failed (api-error)'])
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(calls).toHaveLength(1)
-  await host.clock.advance(SUMMARY_RETRY_MS)
+  await useAfter($, host, SUMMARY_RETRY_MS)
   await host.clock.settle()
   expect(calls).toHaveLength(2)
   expect(host.logs).toHaveLength(1)
@@ -4061,7 +4337,7 @@ test('a failed condensing keeps the cut prompt, is logged once by its reason, an
 test('a prompt that fits PROMPT_SHOWN_MAX is drawn whole and makes no model call', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('Fix the disk full error') } })
   const calls = stubModel(on, { isAnswered: true, text: 'never asked' })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(calls).toHaveLength(0)
@@ -4070,10 +4346,10 @@ test('a prompt that fits PROMPT_SHOWN_MAX is drawn whole and makes no model call
 
 test('a refused transcript read is logged once by its name, keeps the other lines, and is not read again', async ($: Engine, on) => {
   const host = stubHost(on, { transcriptRefuses: true })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(host.logs).toHaveLength(1)
   expect(host.logs[0]).toMatch(/^keepaway: session summary failed \(\w+\)$/)
@@ -4106,7 +4382,7 @@ test('the window draws the newest "Decision:" comment as Decided, and the milest
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 1, closed_issues: 0, due_on: null, description: OBJECTIVE }])
   const issues = JSON.stringify([{ number: 1, title: 'Open one', updatedAt: '2026-10-20T16:00:00Z', url: 'https://github.com/acme/app/issues/1', milestone: { number: 23 }, labels: [] }])
   const host = stubHost(on, { issueView, issues, milestones })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue 106', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
@@ -4124,7 +4400,7 @@ test('no decision comment and no description draw neither the Decided line nor t
   const milestones = JSON.stringify([{ number: 23, title: 'Milestone B', open_issues: 1, closed_issues: 0, due_on: null, description: '  ' }])
   const issues = JSON.stringify([{ number: 1, title: 'Open one', updatedAt: '2026-10-20T16:00:00Z', url: 'https://github.com/acme/app/issues/1', milestone: { number: 23 }, labels: [] }])
   const host = stubHost(on, { issues, milestones })
-  await $.session.start(SESSION)
+  await startAttached($)
   await $.command.run({ command: 'keepaway', args: 'issue 106', ...COMMAND_CONTEXT })
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
@@ -4140,7 +4416,7 @@ test('no decision comment and no description draw neither the Decided line nor t
 test('a transcript that is missing is not stored: it is read again after ten minutes, and its prompt then shows', async ($: Engine, on) => {
   const transcripts: Record<string, string> = {}
   const host = stubHost(on, { transcripts })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(1)
@@ -4151,7 +4427,7 @@ test('a transcript that is missing is not stored: it is read again after ten min
   await host.clock.advance(SUMMARY_RETRY_MS - POLL_MS)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(1)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
   await host.clock.settle()
   expect(headCalls(host)).toHaveLength(2)
   expect(await drawnPane($)).toContain('Fix the disk full error')
@@ -4162,12 +4438,12 @@ test('a transcript that is missing is not stored: it is read again after ten min
 test('a transcript with no user line yet is not stored, and is read again after ten minutes', async ($: Engine, on) => {
   const transcripts: Record<string, string> = { [TRANSCRIPT_OWN]: `${JSON.stringify({ type: 'system', subtype: 'init' })}\n` }
   const host = stubHost(on, { transcripts })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(summaryKeys(host)).toHaveLength(0)
   transcripts[TRANSCRIPT_OWN] = userLine('Fix the disk full error')
-  await host.clock.advance(SUMMARY_RETRY_MS)
+  await useAfter($, host, SUMMARY_RETRY_MS)
   await host.clock.settle()
   expect(headCalls(host).length).toBeGreaterThanOrEqual(2)
   expect(await drawnPane($)).toContain('Fix the disk full error')
@@ -4176,12 +4452,11 @@ test('a transcript with no user line yet is not stored, and is read again after 
 
 test('a user line with no usable text is final: it is kept for the window life, and the transcript is never read again', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine('<system-reminder>Context only</system-reminder>') } })
-  await $.session.start(SESSION)
+  await startAttached($)
   await openPane($)
   await host.clock.settle()
   expect(summaryKeys(host)).toEqual([])
-  await host.clock.advance(SUMMARY_RETRY_MS * 2)
-  await host.clock.settle()
+  await useAfter($, host, SUMMARY_RETRY_MS * 2)
   expect(headCalls(host)).toHaveLength(1)
   expect(await drawnPane($)).not.toContain('Fix the disk full error')
 })
@@ -4208,8 +4483,7 @@ test('#25: two windows asking for the same explanation make one model call', asy
   await host.clock.settle()
   expect(calls).toHaveLength(1)
   secondWindow()
-  await host.clock.advance(POLL_MS)
-  await host.clock.settle()
+  await useAfter($, host)
   expect(calls).toHaveLength(1)
   const lockKey = `model-lock:explain:${SESSION_ID}|${STEP_AT}|${STEP_NAME}`
   expect(host.store.has(lockKey)).toBe(true)
@@ -4225,8 +4499,7 @@ test('#25: a second window does not ask for a brief another window is asking for
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   host.store.set(`model-lock:brief:${OWN_RECORD.sessionId}`, { at: 0 })
   const calls = stubModel(on, { isAnswered: true, text: 'Handoff: from the second window' })
-  await $.session.start(SESSION)
-  await openPane($)
+  await openPaneFirst($)
   await host.clock.settle()
   await host.clock.settle()
   expect(calls).toHaveLength(0)
@@ -4234,8 +4507,7 @@ test('#25: a second window does not ask for a brief another window is asking for
   // The first window writes its line and lets go of its lock; the second window draws that line and asks nothing.
   host.store.delete(`model-lock:brief:${OWN_RECORD.sessionId}`)
   host.store.set('briefs', { [OWN_RECORD.sessionId]: { text: 'Handoff: from the first window', at: 1 } })
-  await host.clock.advance(POLL_MS)
-  await host.clock.settle()
+  await useAfter($, host)
   expect(calls).toHaveLength(0)
   expect(await drawnPane($)).toContain('Handoff: from the first window')
   expect(JSON.stringify(host.store.get('briefs'))).toContain('Handoff: from the first window')
@@ -4257,13 +4529,11 @@ test('#25: a model lock older than its lifetime is ignored, and the ask goes on'
 test('#25: a failed model call releases its lock, and the next attempt after the retry time asks again', async ($: Engine, on) => {
   const host = stubHost(on, { transcripts: { [TRANSCRIPT_OWN]: userLine(LONG_PROMPT) } })
   const calls = stubModel(on, { isAnswered: false, reason: 'overloaded' })
-  await $.session.start(SESSION)
-  await openPane($)
+  await openPaneFirst($)
   await host.clock.settle()
   expect(calls).toHaveLength(1)
   expect(host.store.has(`model-lock:brief:${OWN_RECORD.sessionId}`)).toBe(false)
-  await host.clock.advance(SUMMARY_RETRY_MS)
-  await host.clock.settle()
+  await useAfter($, host, SUMMARY_RETRY_MS)
   expect(calls).toHaveLength(2)
 })
 
@@ -4335,8 +4605,8 @@ test('a missing issue or pull request number is asked once across polls and draw
   await $.session.start(SESSION)
   await $.command.run({ command: 'keepaway', args: 'open', ...COMMAND_CONTEXT })
   await host.clock.settle()
-  await host.clock.advance(POLL_MS)
-  await host.clock.advance(POLL_MS)
+  await useAfter($, host)
+  await useAfter($, host)
   expect(viewCalls(host)).toBe(1)
   expect(host.logs.some(line => line.includes('gh issue call failed'))).toBe(false)
 })
